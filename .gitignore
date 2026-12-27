@@ -1,0 +1,26 @@
+# Compiled binaries & build artifacts
+cirno9bg
+cirno9bg_cpu
+cirno9bg_train
+mac/cirno9bg_metal
+mac/cirno9bg_metal_src.inc
+tools/bench_vs_opensage
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+
+# Large generated training/validation datasets (rebuildable via tools/bench_vs_opensage)
+data/
+
+# Intermediate training checkpoints & deterministic auto-generated bearoff cache
+# (Keep weights/cirno9bg_champion.c9bg tracked!)
+weights/cirno9bg_stage*
+weights/*.tmp
+weights/*.c9bo
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
