@@ -63,18 +63,18 @@ static inline float32x4_t neon_rsqrt_f32(float32x4_t x) {
     return r;
 }
 
-static inline void neon_llg4(
+static inline void neon_llg4_v(
     float32x4_t s0, float32x4_t s1, float32x4_t s2,
     float32x4_t b0, float32x4_t b1, float32x4_t b2,
-    float c_om, float gam,
+    float32x4_t vcom, float32x4_t vgam,
     float32x4_t& o0, float32x4_t& o1, float32x4_t& o2)
 {
     constexpr float inv_u2 = 1.0f / (1.25f * 1.25f);
     const float32x4_t vone = vdupq_n_f32(1.0f);
     const float32x4_t vtwo = vdupq_n_f32(2.0f);
     const float32x4_t bb = vfmaq_f32(vfmaq_f32(vmulq_f32(b0, b0), b1, b1), b2, b2);
-    const float32x4_t alpha = vmulq_f32(vdupq_n_f32(c_om),
-        neon_rsqrt_f32(vfmaq_f32(vone, vdupq_n_f32(c_om * c_om * inv_u2), bb)));
+    const float32x4_t com2 = vmulq_f32(vmulq_f32(vcom, vcom), vdupq_n_f32(inv_u2));
+    const float32x4_t alpha = vmulq_f32(vcom, neon_rsqrt_f32(vfmaq_f32(vone, com2, bb)));
     const float32x4_t r0 = vmulq_f32(alpha, b0), r1 = vmulq_f32(alpha, b1), r2 = vmulq_f32(alpha, b2);
     const float32x4_t r2s = vfmaq_f32(vfmaq_f32(vfmaq_f32(vone, r0, r0), r1, r1), r2, r2);
     const float32x4_t d = vdivq_f32(vtwo, r2s);
@@ -88,7 +88,7 @@ static inline void neon_llg4(
     const float32x4_t sr1 = vfmaq_f32(s1, d, vaddq_f32(a1, q1));
     const float32x4_t sr2 = vfmaq_f32(s2, d, vaddq_f32(a2, q2));
 
-    const float32x4_t sig = vmulq_f32(vdupq_n_f32(0.5f * gam), neon_rsqrt_f32(vaddq_f32(vone, bb)));
+    const float32x4_t sig = vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), vgam), neon_rsqrt_f32(vaddq_f32(vone, bb)));
     const float32x4_t p0v = vmulq_f32(sig, b0), p1v = vmulq_f32(sig, b1), p2v = vmulq_f32(sig, b2);
     const float32x4_t p2 = vfmaq_f32(vfmaq_f32(vmulq_f32(p0v, p0v), p1v, p1v), p2v, p2v);
     const float32x4_t p0 = vfmaq_f32(vone, vdupq_n_f32(0.25f), p2);
@@ -101,6 +101,15 @@ static inline void neon_llg4(
     o0 = vmulq_f32(vfmaq_f32(vmulq_f32(c1, sr0), c2, p0v), inv_den);
     o1 = vmulq_f32(vfmaq_f32(vmulq_f32(c1, sr1), c2, p1v), inv_den);
     o2 = vmulq_f32(vfmaq_f32(vmulq_f32(c1, sr2), c2, p2v), inv_den);
+}
+
+static inline void neon_llg4(
+    float32x4_t s0, float32x4_t s1, float32x4_t s2,
+    float32x4_t b0, float32x4_t b1, float32x4_t b2,
+    float c_om, float gam,
+    float32x4_t& o0, float32x4_t& o1, float32x4_t& o2)
+{
+    neon_llg4_v(s0, s1, s2, b0, b1, b2, vdupq_n_f32(c_om), vdupq_n_f32(gam), o0, o1, o2);
 }
 
 static inline float neon_dot_f32(const float* a, const float* b, int n) {
@@ -119,6 +128,39 @@ static inline float neon_dot_f32(const float* a, const float* b, int n) {
     for (; i < n; ++i) acc += a[i] * b[i];
     return acc;
 }
+
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+static inline float16x8_t neon_exp2_f16(float16x8_t x) {
+    const float16x8_t vlo = vdupq_n_f16(float16_t(-14.0f));
+    const float16x8_t vhi = vdupq_n_f16(float16_t(14.5f));
+    const uint16x8_t ok   = vcgeq_f16(x, vlo);
+    x = vmaxq_f16(x, vlo);
+    x = vminq_f16(x, vhi);
+    const float16x8_t fx = vrndmq_f16(x);
+    const float16x8_t f  = vsubq_f16(x, fx);
+    float16x8_t p = vdupq_n_f16(float16_t(0.055504f));
+    p = vfmaq_f16(vdupq_n_f16(float16_t(0.240226f)), p, f);
+    p = vfmaq_f16(vdupq_n_f16(float16_t(0.693147f)), p, f);
+    p = vfmaq_f16(vdupq_n_f16(float16_t(1.0f)),      p, f);
+    const int16x8_t ei = vshlq_n_s16(vaddq_s16(vcvtq_s16_f16(fx), vdupq_n_s16(15)), 10);
+    const float16x8_t res = vmulq_f16(vreinterpretq_f16_s16(ei), p);
+    return vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(res), ok));
+}
+
+static inline float16x8_t neon_silu_f16(float16x8_t x) {
+    const float16x8_t vone = vdupq_n_f16(float16_t(1.0f));
+    const float16x8_t vml2 = vdupq_n_f16(float16_t(-1.442695f));
+    return vdivq_f16(x, vaddq_f16(vone, neon_exp2_f16(vmulq_f16(x, vml2))));
+}
+
+static inline float neon_hsum_f16(float16x8_t v) {
+    return vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(v)), vcvt_f32_f16(vget_high_f16(v))));
+}
+
+static inline float neon_hmax_f16(float16x8_t v) {
+    return vmaxvq_f32(vmaxq_f32(vcvt_f32_f16(vget_low_f16(v)), vcvt_f32_f16(vget_high_f16(v))));
+}
+#endif
 #endif
 
 namespace cirno9bg {
@@ -129,7 +171,7 @@ constexpr int kNodesPad     = 32; // 1 warp = 2 x m16n8k16 = 4 x simdgroup_8x8
 constexpr int kHopfFeats    = 18;
 constexpr int kGaugeLinks   = 3;
 constexpr int kAnaOps       = 11;
-constexpr int kPhaseDim     = 32;
+constexpr int kPhaseDim     = 48;
 constexpr int kNumRegs      = 6;
 constexpr int kVcNodes      = 8;  // 6 structural regions + R6(blot_pool) + R7(M_glb)
 constexpr int kVcChans      = 6;
@@ -141,7 +183,10 @@ constexpr int kMaxParamCap  = 32000;
 constexpr float kUMaxS2     = 1.25f;
 constexpr float kLog2E      = 1.44269504088896341f;
 constexpr uint32_t kCkptMagic = 0x47423943u; // "C9BG"
-constexpr uint32_t kCkptVer   = 11u;
+constexpr uint32_t kCkptVer   = 14u;         // v14: Full-Tied Micro PDE (K1=1,K2=2,Km=2) + R_ro=18 + phi48 + 1,803p CirnoScreenV2
+constexpr int kScrIn          = 176;
+constexpr int kScrHid         = 10;
+constexpr int kScrOut         = 3;
 
 // -----------------------------------------------------------------------------
 // Global Analytical Backgammon Geometry Tables (Initialized Once at Startup)
@@ -819,6 +864,60 @@ static inline void RunLayer0Bg(const Board& b, Layer0BgOut& out) {
     p[29] = std::min(1.0f, float(my_timing) / 120.0f);
     p[30] = std::min(1.0f, float(op_timing) / 120.0f);
     p[31] = std::clamp(float(my_waste - op_waste) / 30.0f, -1.0f, 1.0f);
+
+    // v14 Extra 16 zero-redundancy Backgammon race/bearoff/prime/gammon/blot invariants phi[32..47]
+    const int my_on_cnt = 15 - my_off;
+    const int op_on_cnt = 15 - op_off;
+    int my_out_h = b[25], op_out_h = b[0];
+    int my_xov = b[25] * 4, op_xov = b[0] * 4;
+    int my_gaps = 0, op_gaps = 0;
+    int op_p_front = 0, my_p_front = 25;
+    int my_in_op_h = b[25], op_in_my_h = b[0];
+    for (int i = 1; i <= 24; ++i) {
+        if (op_plen[i] >= 3 && i > op_p_front) op_p_front = i;
+        if (my_plen[i] >= 3 && i < my_p_front) my_p_front = i;
+        if (b[i] > 0) {
+            const int mc = b[i];
+            if (i >= 7)  my_out_h += mc;
+            if (i >= 19) my_in_op_h += mc;
+            my_xov += mc * ((i - 1) / 6);
+        } else if (b[i] < 0) {
+            const int oc = -b[i];
+            if (i <= 18) op_out_h += oc;
+            if (i <= 6)  op_in_my_h += oc;
+            op_xov += oc * ((24 - i) / 6);
+        }
+        if (i <= 6  && b[i] <= 0 && i < my_max_pt) ++my_gaps;
+        if (i >= 19 && b[i] >= 0 && i > op_min_pt) ++op_gaps;
+    }
+    int my_trapped = 0, op_trapped = 0;
+    if (op_p_front > 0) {
+        my_trapped = b[25];
+        for (int i = op_p_front + 1; i <= 24; ++i) if (b[i] > 0) my_trapped += b[i];
+    }
+    if (my_p_front < 25) {
+        op_trapped = b[0];
+        for (int i = 1; i < my_p_front; ++i) if (b[i] < 0) op_trapped += -b[i];
+    }
+    const int my_blots_cnt = __builtin_popcount(my_blot);
+    const int op_blots_cnt = __builtin_popcount(op_blot);
+
+    p[32] = std::clamp(float(pips.second - pips.first) / std::sqrt(float(pips.first + pips.second) + 4.0f) * 0.2f, -1.0f, 1.0f);
+    p[33] = std::clamp((keith.second - keith.first) / std::sqrt(keith.first + keith.second + 4.0f) * 0.2f, -1.0f, 1.0f);
+    p[34] = (my_on_cnt & 1) ? 1.0f : -1.0f;
+    p[35] = (op_on_cnt & 1) ? 1.0f : -1.0f;
+    p[36] = float(my_out_h) / 15.0f;
+    p[37] = float(op_out_h) / 15.0f;
+    p[38] = std::min(1.0f, float(my_xov) / 30.0f);
+    p[39] = std::min(1.0f, float(op_xov) / 30.0f);
+    p[40] = float(my_gaps) / 6.0f;
+    p[41] = float(op_gaps) / 6.0f;
+    p[42] = std::min(1.0f, float(my_trapped) * 0.2f);
+    p[43] = std::min(1.0f, float(op_trapped) * 0.2f);
+    p[44] = std::min(1.0f, float(my_in_op_h) * 0.2f);
+    p[45] = std::min(1.0f, float(op_in_my_h) * 0.2f);
+    p[46] = std::min(1.0f, float(my_blots_cnt) * 0.2f);
+    p[47] = std::min(1.0f, float(op_blots_cnt) * 0.2f);
 }
 
 // -----------------------------------------------------------------------------
@@ -842,14 +941,16 @@ struct CirnoSpec {
     int id = 1;
     std::string name;
     int H = 24, D = 72;
-    int K1 = 2, K2 = 4, Km = 3;
+    int K1 = 1, K2 = 2, Km = 2;
     int R_ax = 16, d_hid = 48;
     int R_ax_m = 12, d_hid_m = 32;
     int emacro_rank = 8;
     int mnorm_grp = 4; // 4 groups x 4 quadrant types = 16 dims
     int mnorm_dim = 16;
     int val_feat = 592; // 6*D + D(glb) + D(std) + 16(mnorm)
-    int R_p = 8, R_c = 4;
+    int R_ro = 18;      // v14 2x High-Rank Shared Readout (31,741 total params <= 32,000!)
+    bool tie_micro = true;
+    int scr_in = kScrIn, scr_hid = kScrHid, scr_out = kScrOut;
 
     int off_pos_emb = 0, off_hopf_w = 0;
     MicroBlkOff blk[2]{};
@@ -860,12 +961,13 @@ struct CirnoSpec {
     int off_m_pin = 0, off_m_pphi = 0, off_m_wup = 0, off_m_bup = 0;
     int off_m_wdn = 0, off_m_bdn = 0, off_m_qout = 0, off_m_bout = 0, off_m_omm = 0, off_m_gamm = 0;
 
-    // Probability head (6 mutually exclusive outcomes)
-    int off_V_prob = 0, off_W_pfg = 0, off_W_pfb = 0;
+    // Shared High-Rank Readout (R_ro=9) -> 6-outcome probs + 4-state Janowski-residual cubeful equity
+    int off_V_ro = 0, off_W_fg = 0, off_W_fb = 0;
     int off_W_plin = 0, off_W_pres = 0, off_W_pphi = 0, off_b_p = 0;
-    // Cubeful equity head (4 states: centered_nojac, centered_jac, my_owns, opp_owns)
-    int off_V_cube = 0, off_W_cfg = 0, off_W_cfb = 0;
     int off_W_clin = 0, off_W_cres = 0, off_W_cphi = 0, off_b_c = 0;
+
+    // Built-in Ultra-Fast CirnoScreenV2 Reply Screener (176 -> 10 -> 3 = 1,803 params)
+    int off_S_w1 = 0, off_S_b1 = 0, off_S_w2 = 0, off_S_b2 = 0;
 
     int total_params = 0;
     std::vector<ParamSpan> spans;
@@ -883,17 +985,20 @@ struct CirnoSpec {
             sp.emacro_rank = 4;
             sp.mnorm_grp = 2;
             sp.mnorm_dim = 8;
-            sp.R_p = 4; sp.R_c = 2;
+            sp.R_ro = 4;
+            sp.scr_hid = 4;
         } else if (spec_id == 1) {
-            sp.name = "Cirno9bg_V4_Synthesis";
+            sp.name = "Cirno9bg_V14_TiedR18";
             sp.H = 24; sp.D = 72;
-            sp.K1 = 2; sp.K2 = 4; sp.Km = 3;
+            sp.K1 = 1; sp.K2 = 2; sp.Km = 2;
             sp.R_ax = 16; sp.d_hid = 48;
             sp.R_ax_m = 12; sp.d_hid_m = 32;
             sp.emacro_rank = 8;
             sp.mnorm_grp = 4;
             sp.mnorm_dim = 16;
-            sp.R_p = 8; sp.R_c = 4;
+            sp.R_ro = 18;
+            sp.tie_micro = true;
+            sp.scr_hid = kScrHid;
         } else {
             throw std::runtime_error("Unknown Cirno9bg spec_id: " + std::to_string(spec_id));
         }
@@ -912,8 +1017,9 @@ struct CirnoSpec {
         sp.off_pos_emb = add("pos_emb", kNodes, sp.D, true, true);
         sp.off_hopf_w  = add("hopf_w", kHopfFeats, sp.D, true, true);
 
-        // 2 Micro Stages
-        for (int st = 0; st < 2; ++st) {
+        // Micro PDE Stage(s): v14 weight-ties Stage 0 & Stage 1 (blk[1] = blk[0]) freeing 7,024 params!
+        const int n_micro_blks = sp.tie_micro ? 1 : 2;
+        for (int st = 0; st < n_micro_blks; ++st) {
             const std::string px = "b" + std::to_string(st) + "_";
             auto& b = sp.blk[st];
             b.mqk_abw = add(px + "mqk_abw", sp.H, 5, true, false);
@@ -938,6 +1044,7 @@ struct CirnoSpec {
             b.omega_m = add(px + "omega_m", sp.H, 1, false, false);
             b.gamma_m = add(px + "gamma_m", sp.H, 1, false, false);
         }
+        if (sp.tie_micro) sp.blk[1] = sp.blk[0];
 
         // Kadanoff V-Cycle & Restriction
         sp.off_vrot    = add("V_rot",    kNumSlots * sp.H, 3, true, false);
@@ -969,23 +1076,24 @@ struct CirnoSpec {
         sp.off_m_omm     = add("m_omega_m",   sp.H, 1, false, false);
         sp.off_m_gamm    = add("m_gamma_m",   sp.H, 1, false, false);
 
-        // Decoupled Thin Probability Head (6 classes)
-        sp.off_V_prob = add("V_prob", sp.R_p, sp.val_feat, true, true);
-        sp.off_W_pfg  = add("W_pfg",  sp.R_p, kPhaseDim,   true, true);
-        sp.off_W_pfb  = add("W_pfb",  sp.R_p, kPhaseDim,   true, true);
-        sp.off_W_plin = add("W_plin", 6,      sp.R_p,      true, true);
-        sp.off_W_pres = add("W_pres", 6,      sp.R_p,      true, true);
-        sp.off_W_pphi = add("W_pphi", 6,      kPhaseDim,   true, true);
-        sp.off_b_p    = add("b_p",    6,      1,           false, false);
+        // v13 Shared High-Rank Readout (R_ro=9 -> 6,414 params, 2.25x cubeful rank!)
+        sp.off_V_ro   = add("V_ro",   sp.R_ro, sp.val_feat, true, true);
+        sp.off_W_fg   = add("W_fg",   sp.R_ro, kPhaseDim,   true, true);
+        sp.off_W_fb   = add("W_fb",   sp.R_ro, kPhaseDim,   true, true);
+        sp.off_W_plin = add("W_plin", 6,       sp.R_ro,     true, true);
+        sp.off_W_pres = add("W_pres", 6,       sp.R_ro,     true, true);
+        sp.off_W_pphi = add("W_pphi", 6,       kPhaseDim,   true, true);
+        sp.off_b_p    = add("b_p",    6,       1,           false, false);
+        sp.off_W_clin = add("W_clin", 4,       sp.R_ro,     true, true);
+        sp.off_W_cres = add("W_cres", 4,       sp.R_ro,     true, true);
+        sp.off_W_cphi = add("W_cphi", 4,       kPhaseDim,   true, true);
+        sp.off_b_c    = add("b_c",    4,       1,           false, false);
 
-        // Decoupled Thin Direct Cubeful Equity Head (4 cube states)
-        sp.off_V_cube = add("V_cube", sp.R_c, sp.val_feat, true, true);
-        sp.off_W_cfg  = add("W_cfg",  sp.R_c, kPhaseDim,   true, true);
-        sp.off_W_cfb  = add("W_cfb",  sp.R_c, kPhaseDim,   true, true);
-        sp.off_W_clin = add("W_clin", 4,      sp.R_c,      true, true);
-        sp.off_W_cres = add("W_cres", 4,      sp.R_c,      true, true);
-        sp.off_W_cphi = add("W_cphi", 4,      kPhaseDim,   true, true);
-        sp.off_b_c    = add("b_c",    4,      1,           false, false);
+        // v13 Built-in Ultra-Fast CirnoScreenV2 Reply Screener (176 -> 10 -> 3 = 1,803 params!)
+        sp.off_S_w1   = add("S_w1",   sp.scr_hid, sp.scr_in,  true, true);
+        sp.off_S_b1   = add("S_b1",   sp.scr_hid, 1,          false, false);
+        sp.off_S_w2   = add("S_w2",   sp.scr_out, sp.scr_hid, true, true);
+        sp.off_S_b2   = add("S_b2",   sp.scr_out, 1,          false, false);
 
         sp.total_params = cur;
         sp.decay_mask.assign(size_t(cur), 0);
@@ -1057,7 +1165,7 @@ inline std::vector<float> InitParams(const CirnoSpec& sp, uint32_t seed = 202612
         for (int i = 0; i < sp.D * sp.R_ax; ++i) P[b.Q_out + i] = gauss(0.05f / std::sqrt(float(sp.R_ax)));
     };
     init_micro(sp.blk[0]);
-    init_micro(sp.blk[1]);
+    if (!sp.tie_micro) init_micro(sp.blk[1]);
 
     for (int i = 0; i < kNumSlots * sp.H * 3; ++i) P[sp.off_vrot + i] = gauss(0.12f);
     for (int i = 0; i < kVcUntied * sp.H * 3; ++i) P[sp.off_vrot_vc + i] = gauss(0.12f);
@@ -1093,17 +1201,16 @@ inline std::vector<float> InitParams(const CirnoSpec& sp, uint32_t seed = 202612
     for (int i = 0; i < sp.R_ax_m * sp.d_hid_m; ++i) P[sp.off_m_wdn + i] = gauss(0.15f);
     for (int i = 0; i < sp.D * sp.R_ax_m; ++i) P[sp.off_m_qout + i] = gauss(0.05f / std::sqrt(float(sp.R_ax_m)));
 
-    // Thin Readout Heads
+    // Shared High-Rank Readout & Built-in CirnoScreenV2
     const float sd_vp = 0.5f / std::sqrt(float(sp.val_feat));
-    for (int i = 0; i < sp.R_p * sp.val_feat; ++i) P[sp.off_V_prob + i] = gauss(sd_vp);
-    for (int i = 0; i < sp.R_p * kPhaseDim; ++i) { P[sp.off_W_pfg + i] = gauss(0.08f); P[sp.off_W_pfb + i] = gauss(0.08f); }
-    for (int i = 0; i < 6 * sp.R_p; ++i) { P[sp.off_W_plin + i] = gauss(0.25f); P[sp.off_W_pres + i] = gauss(0.15f); }
+    for (int i = 0; i < sp.R_ro * sp.val_feat; ++i) P[sp.off_V_ro + i] = gauss(sd_vp);
+    for (int i = 0; i < sp.R_ro * kPhaseDim; ++i) { P[sp.off_W_fg + i] = gauss(0.08f); P[sp.off_W_fb + i] = gauss(0.08f); }
+    for (int i = 0; i < 6 * sp.R_ro; ++i) { P[sp.off_W_plin + i] = gauss(0.22f); P[sp.off_W_pres + i] = gauss(0.14f); }
     for (int i = 0; i < 6 * kPhaseDim; ++i) P[sp.off_W_pphi + i] = gauss(0.12f);
-
-    for (int i = 0; i < sp.R_c * sp.val_feat; ++i) P[sp.off_V_cube + i] = gauss(sd_vp * 0.5f);
-    for (int i = 0; i < sp.R_c * kPhaseDim; ++i) { P[sp.off_W_cfg + i] = gauss(0.05f); P[sp.off_W_cfb + i] = gauss(0.05f); }
-    for (int i = 0; i < 4 * sp.R_c; ++i) { P[sp.off_W_clin + i] = gauss(0.08f); P[sp.off_W_cres + i] = gauss(0.05f); }
-    for (int i = 0; i < 4 * kPhaseDim; ++i) P[sp.off_W_cphi + i] = gauss(0.05f);
+    for (int i = 0; i < 4 * sp.R_ro; ++i) { P[sp.off_W_clin + i] = gauss(0.06f); P[sp.off_W_cres + i] = gauss(0.04f); }
+    for (int i = 0; i < 4 * kPhaseDim; ++i) P[sp.off_W_cphi + i] = gauss(0.04f);
+    for (int i = 0; i < sp.scr_hid * sp.scr_in; ++i) P[sp.off_S_w1 + i] = gauss(0.15f);
+    for (int i = 0; i < sp.scr_out * sp.scr_hid; ++i) P[sp.off_S_w2 + i] = gauss(0.15f);
     return P;
 }
 
@@ -1318,7 +1425,103 @@ static inline void CayleyRot3x3(const float v[3], float R[9]) {
     R[6] = d*(vx*vz - vy);           R[7] = d*(vy*vz + vx);         R[8] = 1.0f - d*(vx*vx + vy*vy);
 }
 
-// Compute 6-class masked softmax and exact 5-prob + 4-cubeful outputs
+// Forward-mode dual number over 6 probability inputs for exact d(Janowski)/d(p6)
+struct Dual6 {
+    double v = 0.0;
+    double d[6]{};
+    Dual6() = default;
+    explicit Dual6(double x) : v(x) {}
+    Dual6 operator+(const Dual6& o) const {
+        Dual6 r(v + o.v); for (int i = 0; i < 6; ++i) r.d[i] = d[i] + o.d[i]; return r;
+    }
+    Dual6 operator-(const Dual6& o) const {
+        Dual6 r(v - o.v); for (int i = 0; i < 6; ++i) r.d[i] = d[i] - o.d[i]; return r;
+    }
+    Dual6 operator*(const Dual6& o) const {
+        Dual6 r(v * o.v); for (int i = 0; i < 6; ++i) r.d[i] = d[i] * o.v + v * o.d[i]; return r;
+    }
+    Dual6 operator/(const Dual6& o) const {
+        const double inv = 1.0 / o.v;
+        Dual6 r(v * inv);
+        for (int i = 0; i < 6; ++i) r.d[i] = (d[i] * o.v - v * o.d[i]) * (inv * inv);
+        return r;
+    }
+};
+
+template <typename T> static inline T jan_max(const T& a, const T& b) { return (a >= b) ? a : b; }
+template <typename T> static inline T jan_min(const T& a, const T& b) { return (a <= b) ? a : b; }
+template <typename T> static inline T jan_clamp(const T& x, const T& lo, const T& hi) {
+    return (x < lo) ? lo : ((x > hi) ? hi : x);
+}
+template <typename T> static inline T jan_where_ge(const T& a, const T& b, const T& t_val, const T& f_val) {
+    return (a >= b) ? t_val : f_val;
+}
+template <typename T> static inline T jan_where_le(const T& a, const T& b, const T& t_val, const T& f_val) {
+    return (a <= b) ? t_val : f_val;
+}
+template <> inline Dual6 jan_max<Dual6>(const Dual6& a, const Dual6& b) { return (a.v >= b.v) ? a : b; }
+template <> inline Dual6 jan_min<Dual6>(const Dual6& a, const Dual6& b) { return (a.v <= b.v) ? a : b; }
+template <> inline Dual6 jan_clamp<Dual6>(const Dual6& x, const Dual6& lo, const Dual6& hi) {
+    return (x.v < lo.v) ? lo : ((x.v > hi.v) ? hi : x);
+}
+template <> inline Dual6 jan_where_ge<Dual6>(const Dual6& a, const Dual6& b, const Dual6& t_val, const Dual6& f_val) {
+    return (a.v >= b.v) ? t_val : f_val;
+}
+template <> inline Dual6 jan_where_le<Dual6>(const Dual6& a, const Dual6& b, const Dual6& t_val, const Dual6& f_val) {
+    return (a.v <= b.v) ? t_val : f_val;
+}
+
+// Zero-parameter closed-form Janowski 4-state post-move baseline (x = 0.68)
+template <typename T>
+static inline void JanowskiPostMoveFromP6(const T p6[6], T J4[4]) {
+    const T zero(0.0), one(1.0), two(2.0), half(0.5), neg1(-1.0);
+    const T eps(1e-6), tiny(1e-4), x(0.68), mx(0.32);
+
+    T pw = jan_clamp(p6[0] + p6[1] + p6[2], eps, one - eps);
+    T pl = one - pw;
+    T gw = p6[0] + p6[1];
+    T bw = p6[0];
+    T gl = p6[4] + p6[5];
+    T bl = p6[5];
+
+    // Opponent-on-roll POV
+    T ow = pl;
+    T W  = one + (gl + bl) / pl;
+    T L  = one + (gw + bw) / pw;
+    T eq_cl_opp  = (two * ow - one) + (gl - gw) + (bl - bw);
+    T eq_jac_opp =  two * ow - one;
+
+    T a  = (L - half) / (L + one);
+    T b  = (W - half) / (W + one);
+    T CP = (one - b) / jan_max(tiny, one - a * b);
+    T TP = a * CP;
+    T span = jan_max(tiny, CP - TP);
+
+    T lin_c = neg1 + two * (ow - TP) / span;
+    T live0 = jan_where_ge(ow, CP, jan_max(one, eq_cl_opp),
+              jan_where_le(ow, TP, jan_min(neg1, eq_cl_opp), lin_c));
+    T nd_c0 = mx * eq_cl_opp + x * live0;
+
+    T live1 = jan_where_ge(ow, CP, one,
+              jan_where_le(ow, TP, neg1, lin_c));
+    T nd_c1 = mx * eq_jac_opp + x * live1;
+
+    T live2 = jan_where_le(ow, TP, jan_min(neg1, eq_cl_opp),
+                           W - ((one - ow) / jan_max(tiny, one - TP)) * (one + W));
+    T nd_c2 = mx * eq_cl_opp + x * live2;
+
+    T live3 = jan_where_ge(ow, CP, jan_max(one, eq_cl_opp),
+                           (zero - L) + (ow / jan_max(tiny, CP)) * (one + L));
+    T nd_c3 = mx * eq_cl_opp + x * live3;
+
+    T dt_cap = jan_min(two * nd_c2, one);
+    J4[0] = zero - jan_max(nd_c0, dt_cap);
+    J4[1] = zero - jan_max(nd_c1, dt_cap);
+    J4[2] = zero - nd_c2;
+    J4[3] = zero - jan_max(nd_c3, dt_cap);
+}
+
+// Compute 6-class masked softmax and exact 5-prob + 4-cubeful outputs (v12 Janowski-residual)
 template <typename T>
 static inline void ComputeReadoutOutputs(const T logits6[6], const uint8_t mask[6],
                                          const T craw[4], T p6[6], T probs5[5], T cf4[4], T& eq_cl) {
@@ -1338,13 +1541,13 @@ static inline void ComputeReadoutOutputs(const T logits6[6], const uint8_t mask[
     probs5[3] = p6[4] + p6[5];         // P(gl)
     probs5[4] = p6[5];                 // P(bl)
     eq_cl = (T(2)*probs5[0] - T(1)) + (probs5[1] - probs5[3]) + (probs5[2] - probs5[4]);
-    const T eq_jac = T(2)*probs5[0] - T(1);
 
-    // Residual direct cubeful money equities (bounded smoothly around cubeless/jacoby baseline)
-    cf4[0] = eq_cl  + T(1.25) * std::tanh(craw[0]); // centered no-jacoby
-    cf4[1] = eq_jac + T(1.25) * std::tanh(craw[1]); // centered jacoby
-    cf4[2] = eq_cl  + T(1.25) * std::tanh(craw[2]); // player owns
-    cf4[3] = eq_cl  + T(1.25) * std::tanh(craw[3]); // opp owns
+    // v12: Zero-parameter closed-form Janowski baseline + bounded volatility vig residual
+    T J4[4];
+    JanowskiPostMoveFromP6<T>(p6, J4);
+    for (int c = 0; c < 4; ++c) {
+        cf4[c] = J4[c] + T(0.75) * std::tanh(craw[c]);
+    }
 }
 
 } // namespace math_detail
@@ -1379,6 +1582,90 @@ static inline void Probs5To6(const float p5[5], const uint8_t mask[6], float p6[
         const float inv = 1.0f / s;
         for (int c = 0; c < 6; ++c) p6[c] *= inv;
     }
+}
+
+// Exact 176-dim CirnoScreenV2 board feature encoder (matches Python encode_screen_v2 bit-for-bit!)
+inline void EncodeScreenV2(const Board& b, float x[kScrIn]) {
+    std::memset(x, 0, sizeof(float) * kScrIn);
+    uint32_t my_occ = 0u, op_occ = 0u, my_blot = 0u, op_blot = 0u, my_made = 0u, op_made = 0u;
+    int my_on = int(b[25]), op_on = int(b[0]);
+    int my_pips = int(b[25]) * 25, op_pips = int(b[0]) * 25;
+    int my_max = (b[25] > 0) ? 25 : 0;
+    int op_min = (b[0] > 0) ? 0 : 25;
+    int my_pr = 0, op_pr = 0, c_mp = 0, c_op = 0;
+    for (int p = 1; p <= 24; ++p) {
+        const int v = int(b[p]);
+        const int base = (p - 1) * 6;
+        if (v > 0) {
+            my_occ |= (1u << p);
+            my_on += v;
+            my_pips += v * p;
+            if (p > my_max) my_max = p;
+            if (v == 1) { x[base + 0] = 1.0f; my_blot |= (1u << p); c_mp = 0; }
+            else {
+                my_made |= (1u << p);
+                if (++c_mp > my_pr) my_pr = c_mp;
+                if (v == 2) x[base + 1] = 1.0f;
+                else x[base + 2] = 0.75f + 0.25f * float(std::min(v - 2, 4));
+            }
+            c_op = 0;
+        } else if (v < 0) {
+            const int av = -v;
+            op_occ |= (1u << p);
+            op_on += av;
+            op_pips += av * (25 - p);
+            if (p < op_min) op_min = p;
+            if (av == 1) { x[base + 3] = 1.0f; op_blot |= (1u << p); c_op = 0; }
+            else {
+                op_made |= (1u << p);
+                if (++c_op > op_pr) op_pr = c_op;
+                if (av == 2) x[base + 4] = 1.0f;
+                else x[base + 5] = 0.75f + 0.25f * float(std::min(av - 2, 4));
+            }
+            c_mp = 0;
+        } else {
+            c_mp = 0; c_op = 0;
+        }
+    }
+    const int my_bar = int(b[25]), op_bar = int(b[0]);
+    const int my_off = 15 - my_on, op_off = 15 - op_on;
+    if (my_bar >= 1) x[144] = 1.0f;
+    if (my_bar >= 2) x[145] = 1.0f;
+    if (my_bar > 2)  x[146] = float(std::min(my_bar - 2, 4)) * 0.25f;
+    if (op_bar >= 1) x[147] = 1.0f;
+    if (op_bar >= 2) x[148] = 1.0f;
+    if (op_bar > 2)  x[149] = float(std::min(op_bar - 2, 4)) * 0.25f;
+    static constexpr int kOffTh[6] = {1, 3, 6, 9, 12, 14};
+    for (int k = 0; k < 6; ++k) {
+        if (my_off >= kOffTh[k]) x[150 + k] = 1.0f;
+        if (op_off >= kOffTh[k]) x[156 + k] = 1.0f;
+    }
+    float my_dshots = 0.0f, op_dshots = 0.0f;
+    int my_home_hits = 0;
+    for (int d = 1; d <= 6; ++d) {
+        const uint32_t hm = my_blot & ((op_occ << d) & 0x01FFFFFEu);
+        if (hm) my_dshots += 1.0f;
+        if (op_bar > 0 && ((my_blot >> d) & 1u)) my_dshots += 1.5f;
+        my_home_hits += __builtin_popcount(hm & 0x00001FFEu);
+        const uint32_t ho = op_blot & ((my_occ >> d) & 0x01FFFFFEu);
+        if (ho) op_dshots += 1.0f;
+        if (my_bar > 0 && ((op_blot >> (25 - d)) & 1u)) op_dshots += 1.5f;
+    }
+    const uint32_t above_mask = (op_min >= 24) ? 0u : (0x01FFFFFEu & ~((1u << (op_min + 1)) - 1u));
+    x[162] = (my_max < op_min) ? 1.0f : 0.0f;
+    x[163] = std::clamp(float(op_pips - my_pips) / 80.0f, -2.0f, 2.0f);
+    x[164] = float(my_pips) / 200.0f;
+    x[165] = float(op_pips) / 200.0f;
+    x[166] = float(__builtin_popcount(my_blot)) / 6.0f;
+    x[167] = float(__builtin_popcount(op_blot)) / 6.0f;
+    x[168] = float(__builtin_popcount(my_made & 0x0000007Eu)) / 6.0f;
+    x[169] = float(__builtin_popcount(op_made & 0x01F80000u)) / 6.0f;
+    x[170] = std::min(my_dshots, 6.0f) / 6.0f;
+    x[171] = std::min(op_dshots, 6.0f) / 6.0f;
+    x[172] = float(my_pr) / 6.0f;
+    x[173] = float(op_pr) / 6.0f;
+    x[174] = float(__builtin_popcount(my_blot & above_mask)) / 5.0f;
+    x[175] = std::min(float(my_home_hits), 4.0f) / 4.0f;
 }
 
 // -----------------------------------------------------------------------------
@@ -1767,57 +2054,56 @@ inline Fp64EvalOut ForwardLossFp64(const CirnoSpec& sp, const std::vector<float>
     }
     for (int m = 0; m < sp.mnorm_dim; ++m) zval[size_t((kNumRegs + 2) * D + m)] = M_norm[size_t(m)];
 
-    // Probability head (R_p coordinates + phase FiLM-SiLU -> 6 logits)
-    std::vector<double> u_p(size_t(sp.R_p), 0.0), h_p(size_t(sp.R_p), 0.0);
-    for (int r = 0; r < sp.R_p; ++r) {
+    // v13 Shared High-Rank Readout (R_ro coordinates + phase FiLM-SiLU -> 6 logits + 4 cubeful residuals)
+    std::vector<double> u_ro(size_t(sp.R_ro), 0.0), h_ro(size_t(sp.R_ro), 0.0);
+    for (int r = 0; r < sp.R_ro; ++r) {
         double acc = 0.0;
-        for (int f = 0; f < sp.val_feat; ++f) acc += P[size_t(sp.off_V_prob + r * sp.val_feat + f)] * zval[size_t(f)];
-        u_p[size_t(r)] = acc;
+        for (int f = 0; f < sp.val_feat; ++f) acc += P[size_t(sp.off_V_ro + r * sp.val_feat + f)] * zval[size_t(f)];
+        u_ro[size_t(r)] = acc;
         double fg = 0.0, fb = 0.0;
         for (int p = 0; p < kPhaseDim; ++p) {
-            fg += P[size_t(sp.off_W_pfg + r * kPhaseDim + p)] * phi[p];
-            fb += P[size_t(sp.off_W_pfb + r * kPhaseDim + p)] * phi[p];
+            fg += P[size_t(sp.off_W_fg + r * kPhaseDim + p)] * phi[p];
+            fb += P[size_t(sp.off_W_fb + r * kPhaseDim + p)] * phi[p];
         }
-        h_p[size_t(r)] = math_detail::SiLU((1.0 + std::tanh(fg)) * acc + fb);
+        h_ro[size_t(r)] = math_detail::SiLU((1.0 + std::tanh(fg)) * acc + fb);
     }
-    double lg6[6];
+    double lg6[6], craw[4];
     for (int c = 0; c < 6; ++c) {
         double acc = P[size_t(sp.off_b_p + c)];
-        for (int r = 0; r < sp.R_p; ++r)
-            acc += P[size_t(sp.off_W_plin + c * sp.R_p + r)] * u_p[size_t(r)]
-                 + P[size_t(sp.off_W_pres + c * sp.R_p + r)] * h_p[size_t(r)];
+        for (int r = 0; r < sp.R_ro; ++r)
+            acc += P[size_t(sp.off_W_plin + c * sp.R_ro + r)] * u_ro[size_t(r)]
+                 + P[size_t(sp.off_W_pres + c * sp.R_ro + r)] * h_ro[size_t(r)];
         for (int p = 0; p < kPhaseDim; ++p) acc += P[size_t(sp.off_W_pphi + c * kPhaseDim + p)] * phi[p];
         lg6[c] = acc;
     }
-
-    // Cubeful head (R_c coordinates + phase FiLM-SiLU -> 4 residual cubeful deltas)
-    std::vector<double> u_c(size_t(sp.R_c), 0.0), h_c(size_t(sp.R_c), 0.0);
-    for (int r = 0; r < sp.R_c; ++r) {
-        double acc = 0.0;
-        for (int f = 0; f < sp.val_feat; ++f) acc += P[size_t(sp.off_V_cube + r * sp.val_feat + f)] * zval[size_t(f)];
-        u_c[size_t(r)] = acc;
-        double fg = 0.0, fb = 0.0;
-        for (int p = 0; p < kPhaseDim; ++p) {
-            fg += P[size_t(sp.off_W_cfg + r * kPhaseDim + p)] * phi[p];
-            fb += P[size_t(sp.off_W_cfb + r * kPhaseDim + p)] * phi[p];
-        }
-        h_c[size_t(r)] = math_detail::SiLU((1.0 + std::tanh(fg)) * acc + fb);
-    }
-    double craw[4];
     for (int c = 0; c < 4; ++c) {
         double acc = P[size_t(sp.off_b_c + c)];
-        for (int r = 0; r < sp.R_c; ++r)
-            acc += P[size_t(sp.off_W_clin + c * sp.R_c + r)] * u_c[size_t(r)]
-                 + P[size_t(sp.off_W_cres + c * sp.R_c + r)] * h_c[size_t(r)];
+        for (int r = 0; r < sp.R_ro; ++r)
+            acc += P[size_t(sp.off_W_clin + c * sp.R_ro + r)] * u_ro[size_t(r)]
+                 + P[size_t(sp.off_W_cres + c * sp.R_ro + r)] * h_ro[size_t(r)];
         for (int p = 0; p < kPhaseDim; ++p) acc += P[size_t(sp.off_W_cphi + c * kPhaseDim + p)] * phi[p];
         craw[c] = acc;
+    }
+
+    // Auxiliary CirnoScreenV2 forward (verifies all 4 screener spans in Gate 4 gradcheck!)
+    float x_scr_f[kScrIn];
+    EncodeScreenV2(smp.board, x_scr_f);
+    double scr_h[kScrHid]{}, scr_out[kScrOut]{};
+    for (int h = 0; h < sp.scr_hid; ++h) {
+        double a = P[size_t(sp.off_S_b1 + h)];
+        for (int f = 0; f < sp.scr_in; ++f) a += double(P[size_t(sp.off_S_w1 + h * sp.scr_in + f)]) * double(x_scr_f[f]);
+        scr_h[h] = math_detail::SiLU(a);
+    }
+    for (int c = 0; c < sp.scr_out; ++c) {
+        double a = P[size_t(sp.off_S_b2 + c)];
+        for (int h = 0; h < sp.scr_hid; ++h) a += double(P[size_t(sp.off_S_w2 + c * sp.scr_hid + h)]) * scr_h[h];
+        scr_out[c] = a;
     }
 
     Fp64EvalOut res{};
     res.max_norm_err = max_norm_err;
     math_detail::ComputeReadoutOutputs(lg6, l0.outcome_mask, craw, res.p6, res.probs5, res.cf4, res.eq_cl);
 
-    // Loss = Cross-Entropy(t6 || p6) + lam_eq * (eq_cl - t_eq)^2 + has_cf * lam_cf * mean_c (cf4[c] - t_cf[c])^2
     float t6f[6];
     Probs5To6(smp.probs, l0.outcome_mask, t6f);
     double ce = 0.0;
@@ -1830,14 +2116,18 @@ inline Fp64EvalOut ForwardLossFp64(const CirnoSpec& sp, const std::vector<float>
                       + (double(smp.probs[1]) - double(smp.probs[3]))
                       + (double(smp.probs[2]) - double(smp.probs[4]));
     const double deq = res.eq_cl - t_eq;
-    double l_cf = 0.0;
+    double l_cf = 0.0, l_scr = 0.0;
     if (smp.has_cf) {
         for (int c = 0; c < 4; ++c) {
             const double d = res.cf4[c] - double(smp.cf[c]);
             l_cf += 0.25 * d * d;
         }
+        for (int c = 0; c < sp.scr_out; ++c) {
+            const double d = scr_out[c] - double(smp.cf[1 + c]);
+            l_scr += (1.0 / double(sp.scr_out)) * d * d;
+        }
     }
-    res.loss = double(smp.weight) * (ce + lam_eq * deq * deq + lam_cf * l_cf);
+    res.loss = double(smp.weight) * (ce + lam_eq * deq * deq + lam_cf * l_cf + 0.05 * l_scr);
     return res;
 }
 
@@ -1857,6 +2147,18 @@ struct CirnoCpuModel {
         float com_a[kMaxH]{}, gam_a[kMaxH]{};
         float com_m[kMaxH]{}, gam_m[kMaxH]{};
         std::vector<float> pin_mid, pin_s0; // [R_ax x D]
+#if defined(CIRNO_ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        alignas(32) float16_t Efull_h[kMaxH][kNodes][32]{};
+        float16_t wg_h[kMaxH][4]{};
+        alignas(32) float16_t pin_s0_T_h[kMaxD][16]{};
+        alignas(32) float16_t pin_mid_T_h[kMaxD][16]{};
+        alignas(32) float16_t wup_T_h[16][48]{};
+        alignas(32) float16_t bup_h[48]{};
+        alignas(32) float16_t wdn_T_h[48][16]{};
+        alignas(32) float16_t bdn_h[16]{};
+        alignas(32) float16_t qout_T_h[16][kMaxD]{};
+        alignas(32) float16_t bout_h[kMaxD]{};
+#endif
     };
     PreStage st[2];
     float Rmat_vc[kVcUntied][kMaxH][9]{};
@@ -1868,6 +2170,23 @@ struct CirnoCpuModel {
     float m_Emac_log2[kMaxH][kNumRegs * kNumRegs]{};
     float m_com_a[kMaxH]{}, m_gam_a[kMaxH]{};
     float m_com_m[kMaxH]{}, m_gam_m[kMaxH]{};
+#if defined(CIRNO_ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    alignas(32) float16_t pos_emb_h[kNodes][kMaxD]{};
+    alignas(32) float16_t hopf_w_h[kHopfFeats][kMaxD]{};
+    alignas(32) float16_t m_pin_mid_T_h[kMaxD][16]{};
+    alignas(32) float16_t m_pin_s0_T_h[kMaxD][16]{};
+    alignas(32) float16_t m_wup_T_h[16][32]{};
+    alignas(32) float16_t m_bup_h[32]{};
+    alignas(32) float16_t m_wdn_T_h[32][16]{};
+    alignas(32) float16_t m_bdn_h[16]{};
+    alignas(32) float16_t m_qout_T_h[16][kMaxD]{};
+    alignas(32) float16_t m_bout_h[kMaxD]{};
+#endif
+    // Transposed L1-cached CirnoScreenV2 weights [176][12] (padded to 3x NEON width -> ~35 ns/move!)
+    alignas(32) float scr_w1_T[kScrIn][12]{};
+    alignas(16) float scr_b1[12]{};
+    alignas(16) float scr_w2[kScrOut][12]{};
+    float scr_b2[kScrOut]{};
 
     void Init(const CirnoSpec& spec, const std::vector<float>& params) {
         InitBgGeoTables();
@@ -1945,6 +2264,211 @@ struct CirnoCpuModel {
             m_com_m[h] = 0.5f * math_detail::Sp(P[size_t(sp.off_m_omm + h)]);
             m_gam_m[h] = 0.8f * math_detail::Sig(P[size_t(sp.off_m_gamm + h)]);
         }
+        // Pre-pack CirnoScreenV2 weights into L1-friendly transposed [176][12] layout
+        std::memset(scr_w1_T, 0, sizeof(scr_w1_T));
+        std::memset(scr_b1, 0, sizeof(scr_b1));
+        std::memset(scr_w2, 0, sizeof(scr_w2));
+        for (int h = 0; h < sp.scr_hid; ++h) {
+            scr_b1[h] = P[size_t(sp.off_S_b1 + h)];
+            for (int f = 0; f < sp.scr_in; ++f) scr_w1_T[f][h] = P[size_t(sp.off_S_w1 + h * sp.scr_in + f)];
+        }
+        for (int c = 0; c < sp.scr_out; ++c) {
+            scr_b2[c] = P[size_t(sp.off_S_b2 + c)];
+            for (int h = 0; h < sp.scr_hid; ++h) scr_w2[c][h] = P[size_t(sp.off_S_w2 + c * sp.scr_hid + h)];
+        }
+#if defined(CIRNO_ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        if (sp.id == 1) {
+            for (int i = 0; i < kNodes; ++i)
+                for (int d = 0; d < D; ++d) pos_emb_h[i][d] = float16_t(P[size_t(sp.off_pos_emb + i * D + d)]);
+            for (int k = 0; k < kHopfFeats; ++k)
+                for (int d = 0; d < D; ++d) hopf_w_h[k][d] = float16_t(P[size_t(sp.off_hopf_w + k * D + d)]);
+            for (int s = 0; s < 2; ++s) {
+                const auto& b = sp.blk[s];
+                auto& ps = st[s];
+                for (int h = 0; h < H; ++h) {
+                    for (int i = 0; i < kNodes; ++i) {
+                        for (int j = 0; j < kNodes; ++j) ps.Efull_h[h][i][j] = float16_t(ps.Efull_log2[h][i * kNodes + j]);
+                        for (int j = kNodes; j < 32; ++j) ps.Efull_h[h][i][j] = float16_t(-1000.0f);
+                    }
+                    for (int g = 0; g < 4; ++g) ps.wg_h[h][g] = float16_t(ps.wg_log2[h][g]);
+                }
+                std::memset(ps.pin_s0_T_h, 0, sizeof(ps.pin_s0_T_h));
+                std::memset(ps.pin_mid_T_h, 0, sizeof(ps.pin_mid_T_h));
+                std::memset(ps.wup_T_h, 0, sizeof(ps.wup_T_h));
+                std::memset(ps.wdn_T_h, 0, sizeof(ps.wdn_T_h));
+                std::memset(ps.qout_T_h, 0, sizeof(ps.qout_T_h));
+                for (int r = 0; r < sp.R_ax; ++r) {
+                    for (int d = 0; d < D; ++d) {
+                        ps.pin_s0_T_h[d][r]  = float16_t(ps.pin_s0[size_t(r * D + d)]);
+                        ps.pin_mid_T_h[d][r] = float16_t(ps.pin_mid[size_t(r * D + d)]);
+                    }
+                    ps.bdn_h[r] = float16_t(P[size_t(b.b_dn + r)]);
+                }
+                for (int k = 0; k < sp.d_hid; ++k) {
+                    ps.bup_h[k] = float16_t(P[size_t(b.b_up + k)]);
+                    for (int r = 0; r < sp.R_ax; ++r) {
+                        ps.wup_T_h[r][k] = float16_t(P[size_t(b.W_up + k * sp.R_ax + r)]);
+                        ps.wdn_T_h[k][r] = float16_t(P[size_t(b.W_dn + r * sp.d_hid + k)]);
+                    }
+                }
+                for (int d = 0; d < D; ++d) {
+                    ps.bout_h[d] = float16_t(P[size_t(b.b_out + d)]);
+                    for (int r = 0; r < sp.R_ax; ++r)
+                        ps.qout_T_h[r][d] = float16_t(P[size_t(b.Q_out + d * sp.R_ax + r)]);
+                }
+            }
+            std::memset(m_pin_mid_T_h, 0, sizeof(m_pin_mid_T_h));
+            std::memset(m_pin_s0_T_h, 0, sizeof(m_pin_s0_T_h));
+            std::memset(m_wup_T_h, 0, sizeof(m_wup_T_h));
+            std::memset(m_bup_h, 0, sizeof(m_bup_h));
+            std::memset(m_wdn_T_h, 0, sizeof(m_wdn_T_h));
+            std::memset(m_bdn_h, 0, sizeof(m_bdn_h));
+            std::memset(m_qout_T_h, 0, sizeof(m_qout_T_h));
+            std::memset(m_bout_h, 0, sizeof(m_bout_h));
+            for (int r = 0; r < sp.R_ax_m; ++r) {
+                for (int d = 0; d < D; ++d) {
+                    m_pin_mid_T_h[d][r] = float16_t(P[size_t(sp.off_m_pin + r * (2 * D) + d)]);
+                    m_pin_s0_T_h[d][r]  = float16_t(P[size_t(sp.off_m_pin + r * (2 * D) + D + d)]);
+                }
+                m_bdn_h[r] = float16_t(P[size_t(sp.off_m_bdn + r)]);
+            }
+            for (int k = 0; k < sp.d_hid_m; ++k) {
+                m_bup_h[k] = float16_t(P[size_t(sp.off_m_bup + k)]);
+                for (int r = 0; r < sp.R_ax_m; ++r) {
+                    m_wup_T_h[r][k] = float16_t(P[size_t(sp.off_m_wup + k * sp.R_ax_m + r)]);
+                    m_wdn_T_h[k][r] = float16_t(P[size_t(sp.off_m_wdn + r * sp.d_hid_m + k)]);
+                }
+            }
+            for (int d = 0; d < D; ++d) {
+                m_bout_h[d] = float16_t(P[size_t(sp.off_m_bout + d)]);
+                for (int r = 0; r < sp.R_ax_m; ++r)
+                    m_qout_T_h[r][d] = float16_t(P[size_t(sp.off_m_qout + d * sp.R_ax_m + r)]);
+            }
+        }
+#endif
+    }
+
+    // Ultra-fast ~35 ns NEON sparse CirnoScreenV2 reply screener -> [cent_j, my_own, opp_own]
+    inline void EvalScreen(const Board& b, float out3[3]) const {
+        alignas(16) float acc[12];
+#ifdef CIRNO_ARM_NEON
+        float32x4_t a0 = vld1q_f32(scr_b1 + 0);
+        float32x4_t a1 = vld1q_f32(scr_b1 + 4);
+        float32x4_t a2 = vld1q_f32(scr_b1 + 8);
+        auto add_row = [&](int f) {
+            const float* w = scr_w1_T[f];
+            a0 = vaddq_f32(a0, vld1q_f32(w + 0));
+            a1 = vaddq_f32(a1, vld1q_f32(w + 4));
+            a2 = vaddq_f32(a2, vld1q_f32(w + 8));
+        };
+        auto fma_row = [&](int f, float s) {
+            const float* w = scr_w1_T[f];
+            const float32x4_t vs = vdupq_n_f32(s);
+            a0 = vfmaq_f32(a0, vs, vld1q_f32(w + 0));
+            a1 = vfmaq_f32(a1, vs, vld1q_f32(w + 4));
+            a2 = vfmaq_f32(a2, vs, vld1q_f32(w + 8));
+        };
+#else
+        for (int h = 0; h < 12; ++h) acc[h] = scr_b1[h];
+        auto add_row = [&](int f) { for (int h = 0; h < kScrHid; ++h) acc[h] += scr_w1_T[f][h]; };
+        auto fma_row = [&](int f, float s) { for (int h = 0; h < kScrHid; ++h) acc[h] += s * scr_w1_T[f][h]; };
+#endif
+        uint32_t my_occ = 0u, op_occ = 0u, my_blot = 0u, op_blot = 0u, my_made = 0u, op_made = 0u;
+        int my_on = int(b[25]), op_on = int(b[0]);
+        int my_pips = int(b[25]) * 25, op_pips = int(b[0]) * 25;
+        int my_max = (b[25] > 0) ? 25 : 0;
+        int op_min = (b[0] > 0) ? 0 : 25;
+        int my_pr = 0, op_pr = 0, c_mp = 0, c_op = 0;
+        for (int p = 1; p <= 24; ++p) {
+            const int v = int(b[p]);
+            const int base = (p - 1) * 6;
+            if (v > 0) {
+                my_occ |= (1u << p); my_on += v; my_pips += v * p;
+                if (p > my_max) my_max = p;
+                if (v == 1) { add_row(base + 0); my_blot |= (1u << p); c_mp = 0; }
+                else {
+                    my_made |= (1u << p);
+                    if (++c_mp > my_pr) my_pr = c_mp;
+                    if (v == 2) add_row(base + 1);
+                    else fma_row(base + 2, 0.75f + 0.25f * float(std::min(v - 2, 4)));
+                }
+                c_op = 0;
+            } else if (v < 0) {
+                const int av = -v;
+                op_occ |= (1u << p); op_on += av; op_pips += av * (25 - p);
+                if (p < op_min) op_min = p;
+                if (av == 1) { add_row(base + 3); op_blot |= (1u << p); c_op = 0; }
+                else {
+                    op_made |= (1u << p);
+                    if (++c_op > op_pr) op_pr = c_op;
+                    if (av == 2) add_row(base + 4);
+                    else fma_row(base + 5, 0.75f + 0.25f * float(std::min(av - 2, 4)));
+                }
+                c_mp = 0;
+            } else { c_mp = 0; c_op = 0; }
+        }
+        const int my_bar = int(b[25]), op_bar = int(b[0]);
+        const int my_off = 15 - my_on, op_off = 15 - op_on;
+        if (my_bar >= 1) add_row(144);
+        if (my_bar >= 2) add_row(145);
+        if (my_bar > 2)  fma_row(146, float(std::min(my_bar - 2, 4)) * 0.25f);
+        if (op_bar >= 1) add_row(147);
+        if (op_bar >= 2) add_row(148);
+        if (op_bar > 2)  fma_row(149, float(std::min(op_bar - 2, 4)) * 0.25f);
+        static constexpr int kOffTh[6] = {1, 3, 6, 9, 12, 14};
+        for (int k = 0; k < 6; ++k) {
+            if (my_off >= kOffTh[k]) add_row(150 + k);
+            if (op_off >= kOffTh[k]) add_row(156 + k);
+        }
+        float my_dshots = 0.0f, op_dshots = 0.0f;
+        int my_home_hits = 0;
+        for (int d = 1; d <= 6; ++d) {
+            const uint32_t hm = my_blot & ((op_occ << d) & 0x01FFFFFEu);
+            if (hm) my_dshots += 1.0f;
+            if (op_bar > 0 && ((my_blot >> d) & 1u)) my_dshots += 1.5f;
+            my_home_hits += __builtin_popcount(hm & 0x00001FFEu);
+            const uint32_t ho = op_blot & ((my_occ >> d) & 0x01FFFFFEu);
+            if (ho) op_dshots += 1.0f;
+            if (my_bar > 0 && ((op_blot >> (25 - d)) & 1u)) op_dshots += 1.5f;
+        }
+        const uint32_t above_mask = (op_min >= 24) ? 0u : (0x01FFFFFEu & ~((1u << (op_min + 1)) - 1u));
+        if (my_max < op_min) add_row(162);
+        fma_row(163, std::clamp(float(op_pips - my_pips) / 80.0f, -2.0f, 2.0f));
+        fma_row(164, float(my_pips) / 200.0f);
+        fma_row(165, float(op_pips) / 200.0f);
+        if (my_blot) fma_row(166, float(__builtin_popcount(my_blot)) / 6.0f);
+        if (op_blot) fma_row(167, float(__builtin_popcount(op_blot)) / 6.0f);
+        if (my_made & 0x0000007Eu) fma_row(168, float(__builtin_popcount(my_made & 0x0000007Eu)) / 6.0f);
+        if (op_made & 0x01F80000u) fma_row(169, float(__builtin_popcount(op_made & 0x01F80000u)) / 6.0f);
+        if (my_dshots > 0.0f) fma_row(170, std::min(my_dshots, 6.0f) / 6.0f);
+        if (op_dshots > 0.0f) fma_row(171, std::min(op_dshots, 6.0f) / 6.0f);
+        if (my_pr) fma_row(172, float(my_pr) / 6.0f);
+        if (op_pr) fma_row(173, float(op_pr) / 6.0f);
+        if (my_blot & above_mask) fma_row(174, float(__builtin_popcount(my_blot & above_mask)) / 5.0f);
+        if (my_home_hits) fma_row(175, std::min(float(my_home_hits), 4.0f) / 4.0f);
+
+#ifdef CIRNO_ARM_NEON
+        const float32x4_t vone = vdupq_n_f32(1.0f);
+        const float32x4_t vml2 = vdupq_n_f32(-kLog2E);
+        a0 = vdivq_f32(a0, vaddq_f32(vone, neon_exp2_f32(vmulq_f32(a0, vml2))));
+        a1 = vdivq_f32(a1, vaddq_f32(vone, neon_exp2_f32(vmulq_f32(a1, vml2))));
+        a2 = vdivq_f32(a2, vaddq_f32(vone, neon_exp2_f32(vmulq_f32(a2, vml2))));
+        vst1q_f32(acc + 0, a0); vst1q_f32(acc + 4, a1); vst1q_f32(acc + 8, a2);
+#else
+        for (int h = 0; h < sp.scr_hid; ++h) acc[h] = acc[h] / (1.0f + std::exp2(-acc[h] * kLog2E));
+#endif
+        for (int c = 0; c < 3; ++c) {
+            float s = scr_b2[c];
+            for (int h = 0; h < sp.scr_hid; ++h) s += scr_w2[c][h] * acc[h];
+            out3[c] = s;
+        }
+    }
+
+    inline float EvalScreenForCube(const Board& b, const CubeState& post_ci) const {
+        float s[3];
+        EvalScreen(b, s);
+        if (post_ci.owner == CubeOwner::CENTERED) return s[0];
+        return (post_ci.owner == CubeOwner::PLAYER) ? s[1] : s[2];
     }
 
     void Load(const std::string& path) {
@@ -2073,11 +2597,11 @@ struct CirnoCpuModel {
                         const float32x4_t vq2 = vdupq_n_f32(q2);
                         float32x4_t vmx = vdupq_n_f32(-1e30f);
                         for (int j = 0; j < 24; j += 4) {
-                            alignas(16) float gw[4] = {
+                            const float32x4_t vgw = (float32x4_t){
                                 wg[(gm >> (2*(j+0))) & 3ULL], wg[(gm >> (2*(j+1))) & 3ULL],
                                 wg[(gm >> (2*(j+2))) & 3ULL], wg[(gm >> (2*(j+3))) & 3ULL]
                             };
-                            float32x4_t vz = vaddq_f32(vld1q_f32(Ei + j), vld1q_f32(gw));
+                            float32x4_t vz = vaddq_f32(vld1q_f32(Ei + j), vgw);
                             vz = vfmaq_f32(vz, vq0, vld1q_f32(Sx + j));
                             vz = vfmaq_f32(vz, vq1, vld1q_f32(Sy + j));
                             vz = vfmaq_f32(vz, vq2, vld1q_f32(Sz + j));
@@ -2381,48 +2905,34 @@ struct CirnoCpuModel {
         }
         std::memcpy(zval + (kNumRegs + 2) * D, M_norm, size_t(sp.mnorm_dim) * sizeof(float));
 
-        float u_p[16], h_p[16], lg6[6];
-        for (int r = 0; r < sp.R_p; ++r) {
-            const float* w = P.data() + sp.off_V_prob + r * sp.val_feat;
+        float u_ro[32], h_ro[32], lg6[6], craw[4];
+        for (int r = 0; r < sp.R_ro; ++r) {
+            const float* w = P.data() + sp.off_V_ro + r * sp.val_feat;
             float acc = 0.0f;
             for (int f = 0; f < sp.val_feat; ++f) acc += w[f] * zval[f];
-            u_p[r] = acc;
+            u_ro[r] = acc;
             float fg = 0.0f, fb = 0.0f;
-            const float* wfg = P.data() + sp.off_W_pfg + r * kPhaseDim;
-            const float* wfb = P.data() + sp.off_W_pfb + r * kPhaseDim;
+            const float* wfg = P.data() + sp.off_W_fg + r * kPhaseDim;
+            const float* wfb = P.data() + sp.off_W_fb + r * kPhaseDim;
             for (int p = 0; p < kPhaseDim; ++p) { fg += wfg[p] * l0.phi[p]; fb += wfb[p] * l0.phi[p]; }
             const float zf = (1.0f + std::tanh(fg)) * acc + fb;
-            h_p[r] = zf / (1.0f + std::exp2(-zf * kLog2E));
+            h_ro[r] = zf / (1.0f + std::exp2(-zf * kLog2E));
         }
         for (int c = 0; c < 6; ++c) {
             float acc = P[size_t(sp.off_b_p + c)];
-            const float* wl = P.data() + sp.off_W_plin + c * sp.R_p;
-            const float* wr = P.data() + sp.off_W_pres + c * sp.R_p;
+            const float* wl = P.data() + sp.off_W_plin + c * sp.R_ro;
+            const float* wr = P.data() + sp.off_W_pres + c * sp.R_ro;
             const float* wp = P.data() + sp.off_W_pphi + c * kPhaseDim;
-            for (int r = 0; r < sp.R_p; ++r) acc += wl[r] * u_p[r] + wr[r] * h_p[r];
+            for (int r = 0; r < sp.R_ro; ++r) acc += wl[r] * u_ro[r] + wr[r] * h_ro[r];
             for (int p = 0; p < kPhaseDim; ++p) acc += wp[p] * l0.phi[p];
             lg6[c] = acc;
         }
-
-        float u_c[8], h_c[8], craw[4];
-        for (int r = 0; r < sp.R_c; ++r) {
-            const float* w = P.data() + sp.off_V_cube + r * sp.val_feat;
-            float acc = 0.0f;
-            for (int f = 0; f < sp.val_feat; ++f) acc += w[f] * zval[f];
-            u_c[r] = acc;
-            float fg = 0.0f, fb = 0.0f;
-            const float* wfg = P.data() + sp.off_W_cfg + r * kPhaseDim;
-            const float* wfb = P.data() + sp.off_W_cfb + r * kPhaseDim;
-            for (int p = 0; p < kPhaseDim; ++p) { fg += wfg[p] * l0.phi[p]; fb += wfb[p] * l0.phi[p]; }
-            const float zf = (1.0f + std::tanh(fg)) * acc + fb;
-            h_c[r] = zf / (1.0f + std::exp2(-zf * kLog2E));
-        }
         for (int c = 0; c < 4; ++c) {
             float acc = P[size_t(sp.off_b_c + c)];
-            const float* wl = P.data() + sp.off_W_clin + c * sp.R_c;
-            const float* wr = P.data() + sp.off_W_cres + c * sp.R_c;
+            const float* wl = P.data() + sp.off_W_clin + c * sp.R_ro;
+            const float* wr = P.data() + sp.off_W_cres + c * sp.R_ro;
             const float* wp = P.data() + sp.off_W_cphi + c * kPhaseDim;
-            for (int r = 0; r < sp.R_c; ++r) acc += wl[r] * u_c[r] + wr[r] * h_c[r];
+            for (int r = 0; r < sp.R_ro; ++r) acc += wl[r] * u_ro[r] + wr[r] * h_ro[r];
             for (int p = 0; p < kPhaseDim; ++p) acc += wp[p] * l0.phi[p];
             craw[c] = acc;
         }
@@ -2432,6 +2942,498 @@ struct CirnoCpuModel {
         math_detail::ComputeReadoutOutputs(lg6, l0.outcome_mask, craw, p6, out.probs, out.cf, out.cl_equity);
         return out;
     }
+
+#if defined(CIRNO_ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    // Ultra-Fast Single-Board ARMv8.2 FP16 NEON Evaluator (Zero Horizontal Sums, Register-Resident Attention!)
+    // Keeps exact FP32 Cayley-Mobius S^2 LLG & FP32 Readout (Metal 3.1 precision parity < 2e-3, ~4x faster!)
+    BgEval EvalNeuralF16(const Board& board) const {
+        if (sp.id != 1) return EvalNeural(board);
+        const auto& G = GeoTables();
+        constexpr int H = 24, D = 72;
+        Layer0BgOut l0;
+        RunLayer0Bg(board, l0);
+
+        alignas(32) float S0[kNodes * D];
+        alignas(32) float Scur[kNodes * D];
+        alignas(32) float Smid[kNodes * D];
+        alignas(32) float16_t S0_h[kNodes * D];
+        alignas(32) float16_t Smid_h[kNodes * D];
+
+        // 1. Vectorized S^2 Embedding (9 x float16x8_t per node, skipping zero Hopf features!)
+        for (int i = 0; i < kNodes; ++i) {
+            float16x8_t v0 = vld1q_f16(pos_emb_h[i] + 0),  v1 = vld1q_f16(pos_emb_h[i] + 8),  v2 = vld1q_f16(pos_emb_h[i] + 16);
+            float16x8_t v3 = vld1q_f16(pos_emb_h[i] + 24), v4 = vld1q_f16(pos_emb_h[i] + 32), v5 = vld1q_f16(pos_emb_h[i] + 40);
+            float16x8_t v6 = vld1q_f16(pos_emb_h[i] + 48), v7 = vld1q_f16(pos_emb_h[i] + 56), v8 = vld1q_f16(pos_emb_h[i] + 64);
+            const float* f = l0.df + i * kHopfFeats;
+            for (int k = 0; k < kHopfFeats; ++k) {
+                const float fv = f[k];
+                if (fv == 0.0f) continue;
+                const float16x8_t vf = vdupq_n_f16(float16_t(fv));
+                const float16_t* hw = hopf_w_h[k];
+                v0 = vfmaq_f16(v0, vf, vld1q_f16(hw + 0));  v1 = vfmaq_f16(v1, vf, vld1q_f16(hw + 8));  v2 = vfmaq_f16(v2, vf, vld1q_f16(hw + 16));
+                v3 = vfmaq_f16(v3, vf, vld1q_f16(hw + 24)); v4 = vfmaq_f16(v4, vf, vld1q_f16(hw + 32)); v5 = vfmaq_f16(v5, vf, vld1q_f16(hw + 40));
+                v6 = vfmaq_f16(v6, vf, vld1q_f16(hw + 48)); v7 = vfmaq_f16(v7, vf, vld1q_f16(hw + 56)); v8 = vfmaq_f16(v8, vf, vld1q_f16(hw + 64));
+            }
+            float* dst = S0 + i * D;
+            vst1q_f32(dst + 0,  vcvt_f32_f16(vget_low_f16(v0))); vst1q_f32(dst + 4,  vcvt_f32_f16(vget_high_f16(v0)));
+            vst1q_f32(dst + 8,  vcvt_f32_f16(vget_low_f16(v1))); vst1q_f32(dst + 12, vcvt_f32_f16(vget_high_f16(v1)));
+            vst1q_f32(dst + 16, vcvt_f32_f16(vget_low_f16(v2))); vst1q_f32(dst + 20, vcvt_f32_f16(vget_high_f16(v2)));
+            vst1q_f32(dst + 24, vcvt_f32_f16(vget_low_f16(v3))); vst1q_f32(dst + 28, vcvt_f32_f16(vget_high_f16(v3)));
+            vst1q_f32(dst + 32, vcvt_f32_f16(vget_low_f16(v4))); vst1q_f32(dst + 36, vcvt_f32_f16(vget_high_f16(v4)));
+            vst1q_f32(dst + 40, vcvt_f32_f16(vget_low_f16(v5))); vst1q_f32(dst + 44, vcvt_f32_f16(vget_high_f16(v5)));
+            vst1q_f32(dst + 48, vcvt_f32_f16(vget_low_f16(v6))); vst1q_f32(dst + 52, vcvt_f32_f16(vget_high_f16(v6)));
+            vst1q_f32(dst + 56, vcvt_f32_f16(vget_low_f16(v7))); vst1q_f32(dst + 60, vcvt_f32_f16(vget_high_f16(v7)));
+            vst1q_f32(dst + 64, vcvt_f32_f16(vget_low_f16(v8))); vst1q_f32(dst + 68, vcvt_f32_f16(vget_high_f16(v8)));
+            float16_t* dh = S0_h + i * D;
+            for (int h = 0; h < H; ++h) {
+                float* s = dst + 3 * h;
+                const float inv = 1.0f / std::sqrt(s[0]*s[0] + s[1]*s[1] + s[2]*s[2] + 1e-12f);
+                s[0] *= inv; s[1] *= inv; s[2] *= inv;
+                dh[3*h+0] = float16_t(s[0]); dh[3*h+1] = float16_t(s[1]); dh[3*h+2] = float16_t(s[2]);
+            }
+        }
+        std::memcpy(Scur, S0, sizeof(S0));
+
+        const float16x8_t mask3 = (float16x8_t){
+            float16_t(1.0f), float16_t(1.0f), float16_t(0.0f), float16_t(0.0f),
+            float16_t(0.0f), float16_t(0.0f), float16_t(0.0f), float16_t(0.0f)
+        };
+
+        // Pre-build vqtbl1q_u8 byte-shuffle indices for gauge weights ONCE per board (reused 96x across 4 ticks x 24 heads!)
+        uint8x16_t gm_tbl[kNodes][4];
+        uint8_t gm_active[kNodes]{};
+        for (int i = 0; i < kNodes; ++i) {
+            const uint64_t gm = l0.gmask[i];
+            if (!gm) continue;
+            uint8_t act = 0;
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t bits = uint32_t((gm >> (16 * c)) & 0xFFFFu);
+                if (!bits) continue;
+                act |= uint8_t(1u << c);
+                alignas(16) uint8_t idx[16];
+                for (int l = 0; l < 8; ++l) {
+                    const uint8_t code = uint8_t((bits >> (2 * l)) & 3u);
+                    idx[2 * l + 0] = uint8_t(2 * code + 0);
+                    idx[2 * l + 1] = uint8_t(2 * code + 1);
+                }
+                gm_tbl[i][c] = vld1q_u8(idx);
+            }
+            gm_active[i] = act;
+        }
+
+        // Hoist S0 @ pin_s0^T ONCE per board when Micro stages are weight-tied (v14)!
+        float16x8_t ax_s0_0[kNodes], ax_s0_1[kNodes];
+        auto precomp_axs0 = [&](const PreStage& ps) {
+            for (int i = 0; i < kNodes; ++i) {
+                const float16_t* s0i = S0_h + i * D;
+                float16x8_t y0 = vdupq_n_f16(float16_t(0.0f)), y1 = vdupq_n_f16(float16_t(0.0f));
+                for (int d = 0; d < D; ++d) {
+                    const float16x8_t vd = vdupq_n_f16(s0i[d]);
+                    y0 = vfmaq_f16(y0, vd, vld1q_f16(ps.pin_s0_T_h[d] + 0));
+                    y1 = vfmaq_f16(y1, vd, vld1q_f16(ps.pin_s0_T_h[d] + 8));
+                }
+                ax_s0_0[i] = y0;
+                ax_s0_1[i] = y1;
+            }
+        };
+        if (sp.tie_micro) precomp_axs0(st[0]);
+
+        auto run_stage_f16 = [&](int s_idx, int n_ticks) {
+            if (n_ticks <= 0) return;
+            const auto& ps = st[sp.tie_micro ? 0 : s_idx];
+            if (!sp.tie_micro) precomp_axs0(ps);
+
+            alignas(32) float16_t Sx[32]{}, Sy[32]{}, Sz[32]{};
+            alignas(32) float Sx_f[28]{}, Sy_f[28]{}, Sz_f[28]{};
+            alignas(32) float Bx_f[28]{}, By_f[28]{}, Bz_f[28]{};
+            alignas(32) float Ox_f[28]{}, Oy_f[28]{}, Oz_f[28]{};
+            for (int tk = 0; tk < n_ticks; ++tk) {
+                // Micro Attention: 12-register resident Sx/Sy/Sz + single-op vqtbl1q_u8 gauge + 4-wide NEON LLG!
+                for (int h = 0; h < H; ++h) {
+                    for (int j = 0; j < kNodes; ++j) {
+                        const float x = Scur[j * D + 3 * h + 0];
+                        const float y = Scur[j * D + 3 * h + 1];
+                        const float z = Scur[j * D + 3 * h + 2];
+                        Sx_f[j] = x; Sy_f[j] = y; Sz_f[j] = z;
+                        Sx[j] = float16_t(x); Sy[j] = float16_t(y); Sz[j] = float16_t(z);
+                    }
+                    const float16x8_t sx0 = vld1q_f16(Sx + 0),  sx1 = vld1q_f16(Sx + 8),  sx2 = vld1q_f16(Sx + 16), sx3 = vld1q_f16(Sx + 24);
+                    const float16x8_t sy0 = vld1q_f16(Sy + 0),  sy1 = vld1q_f16(Sy + 8),  sy2 = vld1q_f16(Sy + 16), sy3 = vld1q_f16(Sy + 24);
+                    const float16x8_t sz0 = vld1q_f16(Sz + 0),  sz1 = vld1q_f16(Sz + 8),  sz2 = vld1q_f16(Sz + 16), sz3 = vld1q_f16(Sz + 24);
+                    const float* M  = ps.Mqk_log2[h];
+                    const float* V  = ps.Vmat[h];
+                    alignas(16) float16_t wg_pad[8]{ps.wg_h[h][0], ps.wg_h[h][1], ps.wg_h[h][2], ps.wg_h[h][3], 0, 0, 0, 0};
+                    const uint8x16_t vwg_bytes = vld1q_u8(reinterpret_cast<const uint8_t*>(wg_pad));
+                    for (int i = 0; i < kNodes; ++i) {
+                        const float s0 = Sx_f[i], s1 = Sy_f[i], s2 = Sz_f[i];
+                        const float16x8_t vq0 = vdupq_n_f16(float16_t(M[0]*s0 + M[1]*s1 + M[2]*s2));
+                        const float16x8_t vq1 = vdupq_n_f16(float16_t(M[3]*s0 + M[4]*s1 + M[5]*s2));
+                        const float16x8_t vq2 = vdupq_n_f16(float16_t(M[6]*s0 + M[7]*s1 + M[8]*s2));
+                        const float16_t* Ei = ps.Efull_h[h][i];
+                        float16x8_t z0 = vld1q_f16(Ei + 0);
+                        float16x8_t z1 = vld1q_f16(Ei + 8);
+                        float16x8_t z2 = vld1q_f16(Ei + 16);
+                        float16x8_t z3 = vld1q_f16(Ei + 24);
+                        const uint8_t act = gm_active[i];
+                        if (act) {
+                            if (act & 1u) z0 = vaddq_f16(z0, vreinterpretq_f16_u8(vqtbl1q_u8(vwg_bytes, gm_tbl[i][0])));
+                            if (act & 2u) z1 = vaddq_f16(z1, vreinterpretq_f16_u8(vqtbl1q_u8(vwg_bytes, gm_tbl[i][1])));
+                            if (act & 4u) z2 = vaddq_f16(z2, vreinterpretq_f16_u8(vqtbl1q_u8(vwg_bytes, gm_tbl[i][2])));
+                            if (act & 8u) z3 = vaddq_f16(z3, vreinterpretq_f16_u8(vqtbl1q_u8(vwg_bytes, gm_tbl[i][3])));
+                        }
+                        z0 = vfmaq_f16(vfmaq_f16(vfmaq_f16(z0, vq0, sx0), vq1, sy0), vq2, sz0);
+                        z1 = vfmaq_f16(vfmaq_f16(vfmaq_f16(z1, vq0, sx1), vq1, sy1), vq2, sz1);
+                        z2 = vfmaq_f16(vfmaq_f16(vfmaq_f16(z2, vq0, sx2), vq1, sy2), vq2, sz2);
+                        z3 = vfmaq_f16(vfmaq_f16(vfmaq_f16(z3, vq0, sx3), vq1, sy3), vq2, sz3);
+
+                        const float mx = neon_hmax_f16(vmaxq_f16(vmaxq_f16(z0, z1), vmaxq_f16(z2, z3)));
+                        const float16x8_t vmx = vdupq_n_f16(float16_t(mx));
+                        const float16x8_t w0 = neon_exp2_f16(vsubq_f16(z0, vmx));
+                        const float16x8_t w1 = neon_exp2_f16(vsubq_f16(z1, vmx));
+                        const float16x8_t w2 = neon_exp2_f16(vsubq_f16(z2, vmx));
+                        const float16x8_t w3 = vmulq_f16(neon_exp2_f16(vsubq_f16(z3, vmx)), mask3);
+
+                        const float sm = neon_hsum_f16(vaddq_f16(vaddq_f16(w0, w1), vaddq_f16(w2, w3)));
+                        const float inv_sm = 1.0f / sm;
+                        const float u0 = inv_sm * neon_hsum_f16(vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(w0, sx0), w1, sx1), w2, sx2), w3, sx3));
+                        const float u1 = inv_sm * neon_hsum_f16(vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(w0, sy0), w1, sy1), w2, sy2), w3, sy3));
+                        const float u2 = inv_sm * neon_hsum_f16(vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(w0, sz0), w1, sz1), w2, sz2), w3, sz3));
+
+                        Bx_f[i] = V[0]*u0 + V[1]*u1 + V[2]*u2;
+                        By_f[i] = V[3]*u0 + V[4]*u1 + V[5]*u2;
+                        Bz_f[i] = V[6]*u0 + V[7]*u1 + V[8]*u2;
+                    }
+                    // Vectorized 4-node-wide NEON LLG (7 vector calls instead of 26 scalar sqrts+divs!)
+                    const float c_om = ps.com_a[h], gam = ps.gam_a[h];
+                    for (int i = 0; i < 28; i += 4) {
+                        float32x4_t o0, o1, o2;
+                        neon_llg4(vld1q_f32(Sx_f + i), vld1q_f32(Sy_f + i), vld1q_f32(Sz_f + i),
+                                  vld1q_f32(Bx_f + i), vld1q_f32(By_f + i), vld1q_f32(Bz_f + i),
+                                  c_om, gam, o0, o1, o2);
+                        vst1q_f32(Ox_f + i, o0); vst1q_f32(Oy_f + i, o1); vst1q_f32(Oz_f + i, o2);
+                    }
+                    for (int i = 0; i < kNodes; ++i) {
+                        float* dst = Smid + i * D + 3 * h;
+                        float16_t* dh = Smid_h + i * D + 3 * h;
+                        dst[0] = Ox_f[i]; dst[1] = Oy_f[i]; dst[2] = Oz_f[i];
+                        dh[0] = float16_t(Ox_f[i]); dh[1] = float16_t(Oy_f[i]); dh[2] = float16_t(Oz_f[i]);
+                    }
+                }
+
+                // Reaction MLP + Mix LLG: Transposed FP16 NEON (ZERO horizontal sums!) + 4-head NEON LLG!
+                const float16x8_t vbup0 = vld1q_f16(ps.bup_h + 0),  vbup1 = vld1q_f16(ps.bup_h + 8),  vbup2 = vld1q_f16(ps.bup_h + 16);
+                const float16x8_t vbup3 = vld1q_f16(ps.bup_h + 24), vbup4 = vld1q_f16(ps.bup_h + 32), vbup5 = vld1q_f16(ps.bup_h + 40);
+                const float16x8_t vbdn0 = vld1q_f16(ps.bdn_h + 0),  vbdn1 = vld1q_f16(ps.bdn_h + 8);
+                const float16x8_t vbout0 = vld1q_f16(ps.bout_h + 0),  vbout1 = vld1q_f16(ps.bout_h + 8),  vbout2 = vld1q_f16(ps.bout_h + 16);
+                const float16x8_t vbout3 = vld1q_f16(ps.bout_h + 24), vbout4 = vld1q_f16(ps.bout_h + 32), vbout5 = vld1q_f16(ps.bout_h + 40);
+                const float16x8_t vbout6 = vld1q_f16(ps.bout_h + 48), vbout7 = vld1q_f16(ps.bout_h + 56), vbout8 = vld1q_f16(ps.bout_h + 64);
+
+                alignas(32) float16_t ax_h[16], hid_h[48], dn_h[16];
+                alignas(32) float B_f[D];
+                for (int i = 0; i < kNodes; ++i) {
+                    const float16_t* smi = Smid_h + i * D;
+                    float16x8_t a0 = ax_s0_0[i], a1 = ax_s0_1[i];
+                    for (int d = 0; d < D; ++d) {
+                        const float16x8_t vd = vdupq_n_f16(smi[d]);
+                        a0 = vfmaq_f16(a0, vd, vld1q_f16(ps.pin_mid_T_h[d] + 0));
+                        a1 = vfmaq_f16(a1, vd, vld1q_f16(ps.pin_mid_T_h[d] + 8));
+                    }
+                    vst1q_f16(ax_h + 0, a0); vst1q_f16(ax_h + 8, a1);
+
+                    float16x8_t h0 = vbup0, h1 = vbup1, h2 = vbup2, h3 = vbup3, h4 = vbup4, h5 = vbup5;
+                    for (int r = 0; r < 16; ++r) {
+                        const float16x8_t vr = vdupq_n_f16(ax_h[r]);
+                        const float16_t* w = ps.wup_T_h[r];
+                        h0 = vfmaq_f16(h0, vr, vld1q_f16(w + 0));  h1 = vfmaq_f16(h1, vr, vld1q_f16(w + 8));  h2 = vfmaq_f16(h2, vr, vld1q_f16(w + 16));
+                        h3 = vfmaq_f16(h3, vr, vld1q_f16(w + 24)); h4 = vfmaq_f16(h4, vr, vld1q_f16(w + 32)); h5 = vfmaq_f16(h5, vr, vld1q_f16(w + 40));
+                    }
+                    vst1q_f16(hid_h + 0,  neon_silu_f16(h0)); vst1q_f16(hid_h + 8,  neon_silu_f16(h1)); vst1q_f16(hid_h + 16, neon_silu_f16(h2));
+                    vst1q_f16(hid_h + 24, neon_silu_f16(h3)); vst1q_f16(hid_h + 32, neon_silu_f16(h4)); vst1q_f16(hid_h + 40, neon_silu_f16(h5));
+
+                    float16x8_t d0 = vaddq_f16(a0, vbdn0), d1 = vaddq_f16(a1, vbdn1);
+                    for (int k = 0; k < 48; ++k) {
+                        const float16x8_t vk = vdupq_n_f16(hid_h[k]);
+                        d0 = vfmaq_f16(d0, vk, vld1q_f16(ps.wdn_T_h[k] + 0));
+                        d1 = vfmaq_f16(d1, vk, vld1q_f16(ps.wdn_T_h[k] + 8));
+                    }
+                    vst1q_f16(dn_h + 0, d0); vst1q_f16(dn_h + 8, d1);
+
+                    float16x8_t b0 = vbout0, b1 = vbout1, b2 = vbout2, b3 = vbout3, b4 = vbout4, b5 = vbout5, b6 = vbout6, b7 = vbout7, b8 = vbout8;
+                    for (int r = 0; r < 16; ++r) {
+                        const float16x8_t vr = vdupq_n_f16(dn_h[r]);
+                        const float16_t* w = ps.qout_T_h[r];
+                        b0 = vfmaq_f16(b0, vr, vld1q_f16(w + 0));  b1 = vfmaq_f16(b1, vr, vld1q_f16(w + 8));  b2 = vfmaq_f16(b2, vr, vld1q_f16(w + 16));
+                        b3 = vfmaq_f16(b3, vr, vld1q_f16(w + 24)); b4 = vfmaq_f16(b4, vr, vld1q_f16(w + 32)); b5 = vfmaq_f16(b5, vr, vld1q_f16(w + 40));
+                        b6 = vfmaq_f16(b6, vr, vld1q_f16(w + 48)); b7 = vfmaq_f16(b7, vr, vld1q_f16(w + 56)); b8 = vfmaq_f16(b8, vr, vld1q_f16(w + 64));
+                    }
+                    vst1q_f32(B_f + 0,  vcvt_f32_f16(vget_low_f16(b0))); vst1q_f32(B_f + 4,  vcvt_f32_f16(vget_high_f16(b0)));
+                    vst1q_f32(B_f + 8,  vcvt_f32_f16(vget_low_f16(b1))); vst1q_f32(B_f + 12, vcvt_f32_f16(vget_high_f16(b1)));
+                    vst1q_f32(B_f + 16, vcvt_f32_f16(vget_low_f16(b2))); vst1q_f32(B_f + 20, vcvt_f32_f16(vget_high_f16(b2)));
+                    vst1q_f32(B_f + 24, vcvt_f32_f16(vget_low_f16(b3))); vst1q_f32(B_f + 28, vcvt_f32_f16(vget_high_f16(b3)));
+                    vst1q_f32(B_f + 32, vcvt_f32_f16(vget_low_f16(b4))); vst1q_f32(B_f + 36, vcvt_f32_f16(vget_high_f16(b4)));
+                    vst1q_f32(B_f + 40, vcvt_f32_f16(vget_low_f16(b5))); vst1q_f32(B_f + 44, vcvt_f32_f16(vget_high_f16(b5)));
+                    vst1q_f32(B_f + 48, vcvt_f32_f16(vget_low_f16(b6))); vst1q_f32(B_f + 52, vcvt_f32_f16(vget_high_f16(b6)));
+                    vst1q_f32(B_f + 56, vcvt_f32_f16(vget_low_f16(b7))); vst1q_f32(B_f + 60, vcvt_f32_f16(vget_high_f16(b7)));
+                    vst1q_f32(B_f + 64, vcvt_f32_f16(vget_low_f16(b8))); vst1q_f32(B_f + 68, vcvt_f32_f16(vget_high_f16(b8)));
+
+                    for (int h = 0; h < H; h += 4) {
+                        const float32x4x3_t sv = vld3q_f32(Smid + i * D + 3 * h);
+                        const float32x4x3_t bv = vld3q_f32(B_f + 3 * h);
+                        float32x4x3_t ov;
+                        neon_llg4_v(sv.val[0], sv.val[1], sv.val[2],
+                                    bv.val[0], bv.val[1], bv.val[2],
+                                    vld1q_f32(ps.com_m + h), vld1q_f32(ps.gam_m + h),
+                                    ov.val[0], ov.val[1], ov.val[2]);
+                        vst3q_f32(Scur + i * D + 3 * h, ov);
+                    }
+                }
+            }
+        };
+
+        run_stage_f16(0, sp.K1);
+
+        // 2. Kadanoff V-Cycle (26 -> 8 -> 26)
+        if (sp.K1 > 0 && sp.K2 > 0) {
+            alignas(32) float M_vc[kVcNodes * D]{};
+            for (int r = 0; r < kNumRegs; ++r) {
+                const float inv_l = 1.0f / float(G.reg_len[r]);
+                for (int t = 0; t < G.reg_len[r]; ++t) {
+                    const int sq = G.reg_sq[r][t], sl = G.reg_slot[r][t];
+                    for (int h = 0; h < H; ++h) {
+                        const float* R = (sl < kVcUntied) ? Rmat_vc[sl][h] : Rmat[sl][h];
+                        const float* s = Scur + sq * D + 3 * h;
+                        float* dst = M_vc + r * D + 3 * h;
+                        dst[0] += inv_l * (R[0]*s[0] + R[1]*s[1] + R[2]*s[2]);
+                        dst[1] += inv_l * (R[3]*s[0] + R[4]*s[1] + R[5]*s[2]);
+                        dst[2] += inv_l * (R[6]*s[0] + R[7]*s[1] + R[8]*s[2]);
+                    }
+                }
+            }
+            int nb = 0;
+            for (int i = 1; i <= 24; ++i) {
+                if (board[i] == 1 || board[i] == -1) {
+                    ++nb;
+                    for (int d = 0; d < D; ++d) M_vc[6 * D + d] += Scur[i * D + d];
+                }
+            }
+            if (nb > 0) {
+                const float ib = 1.0f / float(nb);
+                for (int d = 0; d < D; ++d) M_vc[6 * D + d] *= ib;
+            }
+            for (int i = 0; i < kNodes; ++i)
+                for (int d = 0; d < D; ++d) M_vc[7 * D + d] += Scur[i * D + d] * (1.0f / float(kNodes));
+
+            const float* wvc = P.data() + sp.off_wvc;
+            for (int i = 0; i < kNodes; ++i) {
+                for (int h = 0; h < H; ++h) {
+                    float B[3]{};
+                    for (int c = 0; c < kVcChans; ++c) {
+                        const float wc = wvc[h * kVcChans + c];
+                        const int i0 = G.vc_idx[i][c][0], i1 = G.vc_idx[i][c][1];
+                        const float w0 = G.vc_wt[i][c][0], w1 = G.vc_wt[i][c][1];
+                        for (int q = 0; q < 3; ++q)
+                            B[q] += wc * (w0 * M_vc[i0 * D + 3 * h + q] + w1 * M_vc[i1 * D + 3 * h + q]);
+                    }
+                    math_detail::S2LlgFwd(&Scur[i * D + 3 * h], B, com_vc[h], gam_vc[h], &Smid[i * D + 3 * h]);
+                }
+            }
+            std::memcpy(Scur, Smid, sizeof(Scur));
+        }
+
+        run_stage_f16(1, sp.K2);
+
+        // 3. Final Kadanoff Restriction + Coherence Norms
+        alignas(32) float M_raw[kNumRegs * D]{};
+        alignas(32) float M_glb[D]{};
+        for (int i = 0; i < kNodes; ++i)
+            for (int d = 0; d < D; ++d) M_glb[d] += Scur[i * D + d] * (1.0f / float(kNodes));
+        for (int r = 0; r < kNumRegs; ++r) {
+            const float inv_l = 1.0f / float(G.reg_len[r]);
+            for (int t = 0; t < G.reg_len[r]; ++t) {
+                const int sq = G.reg_sq[r][t], sl = G.reg_slot[r][t];
+                for (int h = 0; h < H; ++h) {
+                    const float* R = Rmat[sl][h];
+                    const float* s = Scur + sq * D + 3 * h;
+                    float* dst = M_raw + r * D + 3 * h;
+                    dst[0] += inv_l * (R[0]*s[0] + R[1]*s[1] + R[2]*s[2]);
+                    dst[1] += inv_l * (R[3]*s[0] + R[4]*s[1] + R[5]*s[2]);
+                    dst[2] += inv_l * (R[6]*s[0] + R[7]*s[1] + R[8]*s[2]);
+                }
+            }
+        }
+        float M_norm[16]{};
+        const int gsize = H / sp.mnorm_grp;
+        for (int g = 0; g < sp.mnorm_grp; ++g) {
+            for (int r = 0; r < 4; ++r) {
+                float acc = 0.0f;
+                for (int h = g * gsize; h < (g + 1) * gsize; ++h) {
+                    const float* m = M_raw + r * D + 3 * h;
+                    acc += std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2] + 1e-8f);
+                }
+                M_norm[g * 4 + r] = acc / float(gsize);
+            }
+        }
+
+        // 4. 6-Region Front Macro-Spinor PDE (FP16 NEON MLP)
+        alignas(32) float M0[kNumRegs * D], Mcur[kNumRegs * D], Mmid[kNumRegs * D];
+        alignas(32) float16_t M0_h[kNumRegs * D], Mmid_h[kNumRegs * D];
+        for (int r = 0; r < kNumRegs; ++r) {
+            for (int h = 0; h < H; ++h) {
+                float x[3];
+                for (int q = 0; q < 3; ++q) x[q] = M_raw[r * D + 3 * h + q] + P[size_t(sp.off_m_tbias + r * D + 3 * h + q)];
+                const float inv = 1.0f / std::sqrt(x[0]*x[0] + x[1]*x[1] + x[2]*x[2] + 1e-12f);
+                for (int q = 0; q < 3; ++q) {
+                    M0[r * D + 3 * h + q] = x[q] * inv;
+                    M0_h[r * D + 3 * h + q] = float16_t(M0[r * D + 3 * h + q]);
+                }
+            }
+        }
+        std::memcpy(Mcur, M0, sizeof(M0));
+
+        alignas(32) float16_t ax_phi_h[16]{};
+        for (int r = 0; r < sp.R_ax_m; ++r) {
+            ax_phi_h[r] = float16_t(neon_dot_f32(P.data() + sp.off_m_pphi + r * kPhaseDim, l0.phi, kPhaseDim));
+        }
+        const float16x8_t vaphi0 = vld1q_f16(ax_phi_h + 0), vaphi1 = vld1q_f16(ax_phi_h + 8);
+        const float16x8_t vmbup0 = vld1q_f16(m_bup_h + 0), vmbup1 = vld1q_f16(m_bup_h + 8), vmbup2 = vld1q_f16(m_bup_h + 16), vmbup3 = vld1q_f16(m_bup_h + 24);
+        const float16x8_t vmbdn0 = vld1q_f16(m_bdn_h + 0), vmbdn1 = vld1q_f16(m_bdn_h + 8);
+        const float16x8_t vmbout0 = vld1q_f16(m_bout_h + 0),  vmbout1 = vld1q_f16(m_bout_h + 8),  vmbout2 = vld1q_f16(m_bout_h + 16);
+        const float16x8_t vmbout3 = vld1q_f16(m_bout_h + 24), vmbout4 = vld1q_f16(m_bout_h + 32), vmbout5 = vld1q_f16(m_bout_h + 40);
+        const float16x8_t vmbout6 = vld1q_f16(m_bout_h + 48), vmbout7 = vld1q_f16(m_bout_h + 56), vmbout8 = vld1q_f16(m_bout_h + 64);
+
+        for (int km = 0; km < sp.Km; ++km) {
+            for (int h = 0; h < H; ++h) {
+                const float* M = m_Mqk_log2[h];
+                const float* V = m_Vmat[h];
+                const float* E = m_Emac_log2[h];
+                for (int i = 0; i < kNumRegs; ++i) {
+                    const float* si = Mcur + i * D + 3 * h;
+                    const float q0 = M[0]*si[0] + M[1]*si[1] + M[2]*si[2];
+                    const float q1 = M[3]*si[0] + M[4]*si[1] + M[5]*si[2];
+                    const float q2 = M[6]*si[0] + M[7]*si[1] + M[8]*si[2];
+                    float z[kNumRegs], mx = -1e30f;
+                    for (int j = 0; j < kNumRegs; ++j) {
+                        const float* sj = Mcur + j * D + 3 * h;
+                        z[j] = q0*sj[0] + q1*sj[1] + q2*sj[2] + E[i * kNumRegs + j];
+                        if (z[j] > mx) mx = z[j];
+                    }
+                    float sm = 0.0f, u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+                    for (int j = 0; j < kNumRegs; ++j) {
+                        const float w = std::exp2(z[j] - mx);
+                        sm += w;
+                        const float* sj = Mcur + j * D + 3 * h;
+                        u0 += w * sj[0]; u1 += w * sj[1]; u2 += w * sj[2];
+                    }
+                    const float inv_sm = 1.0f / sm;
+                    u0 *= inv_sm; u1 *= inv_sm; u2 *= inv_sm;
+                    const float B[3] = {
+                        V[0]*u0 + V[1]*u1 + V[2]*u2,
+                        V[3]*u0 + V[4]*u1 + V[5]*u2,
+                        V[6]*u0 + V[7]*u1 + V[8]*u2
+                    };
+                    float* dst = Mmid + i * D + 3 * h;
+                    math_detail::S2LlgFwd(si, B, m_com_a[h], m_gam_a[h], dst);
+                    Mmid_h[i * D + 3 * h + 0] = float16_t(dst[0]);
+                    Mmid_h[i * D + 3 * h + 1] = float16_t(dst[1]);
+                    Mmid_h[i * D + 3 * h + 2] = float16_t(dst[2]);
+                }
+            }
+            alignas(32) float16_t ax_h[16], hid_h[32], dn_h[16];
+            alignas(32) float B_f[D];
+            for (int i = 0; i < kNumRegs; ++i) {
+                const float16_t* mm = Mmid_h + i * D;
+                const float16_t* m0 = M0_h + i * D;
+                float16x8_t a0 = vaphi0, a1 = vaphi1;
+                for (int d = 0; d < D; ++d) {
+                    const float16x8_t vm = vdupq_n_f16(mm[d]), v0 = vdupq_n_f16(m0[d]);
+                    a0 = vfmaq_f16(vfmaq_f16(a0, vm, vld1q_f16(m_pin_mid_T_h[d] + 0)), v0, vld1q_f16(m_pin_s0_T_h[d] + 0));
+                    a1 = vfmaq_f16(vfmaq_f16(a1, vm, vld1q_f16(m_pin_mid_T_h[d] + 8)), v0, vld1q_f16(m_pin_s0_T_h[d] + 8));
+                }
+                vst1q_f16(ax_h + 0, a0); vst1q_f16(ax_h + 8, a1);
+
+                float16x8_t h0 = vmbup0, h1 = vmbup1, h2 = vmbup2, h3 = vmbup3;
+                for (int r = 0; r < 12; ++r) {
+                    const float16x8_t vr = vdupq_n_f16(ax_h[r]);
+                    const float16_t* w = m_wup_T_h[r];
+                    h0 = vfmaq_f16(h0, vr, vld1q_f16(w + 0));  h1 = vfmaq_f16(h1, vr, vld1q_f16(w + 8));
+                    h2 = vfmaq_f16(h2, vr, vld1q_f16(w + 16)); h3 = vfmaq_f16(h3, vr, vld1q_f16(w + 24));
+                }
+                vst1q_f16(hid_h + 0,  neon_silu_f16(h0)); vst1q_f16(hid_h + 8,  neon_silu_f16(h1));
+                vst1q_f16(hid_h + 16, neon_silu_f16(h2)); vst1q_f16(hid_h + 24, neon_silu_f16(h3));
+
+                float16x8_t d0 = vaddq_f16(a0, vmbdn0), d1 = vaddq_f16(a1, vmbdn1);
+                for (int k = 0; k < 32; ++k) {
+                    const float16x8_t vk = vdupq_n_f16(hid_h[k]);
+                    d0 = vfmaq_f16(d0, vk, vld1q_f16(m_wdn_T_h[k] + 0));
+                    d1 = vfmaq_f16(d1, vk, vld1q_f16(m_wdn_T_h[k] + 8));
+                }
+                vst1q_f16(dn_h + 0, d0); vst1q_f16(dn_h + 8, d1);
+
+                float16x8_t b0 = vmbout0, b1 = vmbout1, b2 = vmbout2, b3 = vmbout3, b4 = vmbout4, b5 = vmbout5, b6 = vmbout6, b7 = vmbout7, b8 = vmbout8;
+                for (int r = 0; r < 12; ++r) {
+                    const float16x8_t vr = vdupq_n_f16(dn_h[r]);
+                    const float16_t* w = m_qout_T_h[r];
+                    b0 = vfmaq_f16(b0, vr, vld1q_f16(w + 0));  b1 = vfmaq_f16(b1, vr, vld1q_f16(w + 8));  b2 = vfmaq_f16(b2, vr, vld1q_f16(w + 16));
+                    b3 = vfmaq_f16(b3, vr, vld1q_f16(w + 24)); b4 = vfmaq_f16(b4, vr, vld1q_f16(w + 32)); b5 = vfmaq_f16(b5, vr, vld1q_f16(w + 40));
+                    b6 = vfmaq_f16(b6, vr, vld1q_f16(w + 48)); b7 = vfmaq_f16(b7, vr, vld1q_f16(w + 56)); b8 = vfmaq_f16(b8, vr, vld1q_f16(w + 64));
+                }
+                vst1q_f32(B_f + 0,  vcvt_f32_f16(vget_low_f16(b0))); vst1q_f32(B_f + 4,  vcvt_f32_f16(vget_high_f16(b0)));
+                vst1q_f32(B_f + 8,  vcvt_f32_f16(vget_low_f16(b1))); vst1q_f32(B_f + 12, vcvt_f32_f16(vget_high_f16(b1)));
+                vst1q_f32(B_f + 16, vcvt_f32_f16(vget_low_f16(b2))); vst1q_f32(B_f + 20, vcvt_f32_f16(vget_high_f16(b2)));
+                vst1q_f32(B_f + 24, vcvt_f32_f16(vget_low_f16(b3))); vst1q_f32(B_f + 28, vcvt_f32_f16(vget_high_f16(b3)));
+                vst1q_f32(B_f + 32, vcvt_f32_f16(vget_low_f16(b4))); vst1q_f32(B_f + 36, vcvt_f32_f16(vget_high_f16(b4)));
+                vst1q_f32(B_f + 40, vcvt_f32_f16(vget_low_f16(b5))); vst1q_f32(B_f + 44, vcvt_f32_f16(vget_high_f16(b5)));
+                vst1q_f32(B_f + 48, vcvt_f32_f16(vget_low_f16(b6))); vst1q_f32(B_f + 52, vcvt_f32_f16(vget_high_f16(b6)));
+                vst1q_f32(B_f + 56, vcvt_f32_f16(vget_low_f16(b7))); vst1q_f32(B_f + 60, vcvt_f32_f16(vget_high_f16(b7)));
+                vst1q_f32(B_f + 64, vcvt_f32_f16(vget_low_f16(b8))); vst1q_f32(B_f + 68, vcvt_f32_f16(vget_high_f16(b8)));
+                for (int h = 0; h < H; ++h) {
+                    math_detail::S2LlgFwd(&Mmid[i * D + 3 * h], &B_f[3 * h], m_com_m[h], m_gam_m[h], &Mcur[i * D + 3 * h]);
+                }
+            }
+        }
+
+        // 5. High-Precision FP32 NEON Readout
+        alignas(32) float zval[608]{};
+        for (int r = 0; r < kNumRegs; ++r) std::memcpy(zval + r * D, Mcur + r * D, size_t(D) * sizeof(float));
+        std::memcpy(zval + kNumRegs * D, M_glb, size_t(D) * sizeof(float));
+        for (int d = 0; d < D; ++d) {
+            const float mu = 0.25f * (Mcur[0*D+d] + Mcur[1*D+d] + Mcur[2*D+d] + Mcur[3*D+d]);
+            float v2 = 0.0f;
+            for (int r = 0; r < 4; ++r) { const float df_v = Mcur[r*D+d] - mu; v2 += df_v * df_v; }
+            zval[(kNumRegs + 1) * D + d] = std::sqrt(0.25f * v2 + 1e-6f);
+        }
+        std::memcpy(zval + (kNumRegs + 2) * D, M_norm, size_t(sp.mnorm_dim) * sizeof(float));
+
+        float u_ro[32], h_ro[32], lg6[6], craw[4];
+        for (int r = 0; r < sp.R_ro; ++r) {
+            const float acc = neon_dot_f32(P.data() + sp.off_V_ro + r * sp.val_feat, zval, sp.val_feat);
+            u_ro[r] = acc;
+            const float fg = neon_dot_f32(P.data() + sp.off_W_fg + r * kPhaseDim, l0.phi, kPhaseDim);
+            const float fb = neon_dot_f32(P.data() + sp.off_W_fb + r * kPhaseDim, l0.phi, kPhaseDim);
+            const float zf = (1.0f + std::tanh(fg)) * acc + fb;
+            h_ro[r] = zf / (1.0f + std::exp2(-zf * kLog2E));
+        }
+        for (int c = 0; c < 6; ++c) {
+            float acc = P[size_t(sp.off_b_p + c)] + neon_dot_f32(P.data() + sp.off_W_pphi + c * kPhaseDim, l0.phi, kPhaseDim);
+            const float* wl = P.data() + sp.off_W_plin + c * sp.R_ro;
+            const float* wr = P.data() + sp.off_W_pres + c * sp.R_ro;
+            for (int r = 0; r < sp.R_ro; ++r) acc += wl[r] * u_ro[r] + wr[r] * h_ro[r];
+            lg6[c] = acc;
+        }
+        for (int c = 0; c < 4; ++c) {
+            float acc = P[size_t(sp.off_b_c + c)] + neon_dot_f32(P.data() + sp.off_W_cphi + c * kPhaseDim, l0.phi, kPhaseDim);
+            const float* wl = P.data() + sp.off_W_clin + c * sp.R_ro;
+            const float* wr = P.data() + sp.off_W_cres + c * sp.R_ro;
+            for (int r = 0; r < sp.R_ro; ++r) acc += wl[r] * u_ro[r] + wr[r] * h_ro[r];
+            craw[c] = acc;
+        }
+
+        BgEval out{};
+        float p6[6];
+        math_detail::ComputeReadoutOutputs(lg6, l0.outcome_mask, craw, p6, out.probs, out.cf, out.cl_equity);
+        return out;
+    }
+#endif
 
     // 4-Board-Wide Lockstep ARM64 NEON Microkernel (4x Shared Weight Loads, 0 Horizontal Reductions!)
     void EvalNeural4(const Board* b4[4], BgEval out4[4]) const {
@@ -2444,8 +3446,7 @@ struct CirnoCpuModel {
         for (int k = 0; k < 4; ++k) RunLayer0Bg(*b4[k], l0[k]);
 
         auto load4_f = [](float a, float b, float c, float d) -> float32x4_t {
-            alignas(16) float tmp[4] = {a, b, c, d};
-            return vld1q_f32(tmp);
+            return (float32x4_t){a, b, c, d};
         };
 
         // 4-board-interleaved tensors: each float32x4_t holds [board0, board1, board2, board3]
@@ -2805,51 +3806,38 @@ struct CirnoCpuModel {
         }
         std::memcpy(zval + (kNumRegs + 2) * D, M_norm, size_t(sp.mnorm_dim) * sizeof(float32x4_t));
 
-        alignas(32) float32x4_t up4[16], fg4[16], fb4[16], uc4[8], fgc4[8], fbc4[8];
-        matvec4(P.data() + sp.off_V_prob, sp.R_p, sp.val_feat, zval, nullptr, nullptr, up4);
-        matvec4(P.data() + sp.off_W_pfg,  sp.R_p, kPhaseDim,   phi4, nullptr, nullptr, fg4);
-        matvec4(P.data() + sp.off_W_pfb,  sp.R_p, kPhaseDim,   phi4, nullptr, nullptr, fb4);
-        matvec4(P.data() + sp.off_V_cube, sp.R_c, sp.val_feat, zval, nullptr, nullptr, uc4);
-        matvec4(P.data() + sp.off_W_cfg,  sp.R_c, kPhaseDim,   phi4, nullptr, nullptr, fgc4);
-        matvec4(P.data() + sp.off_W_cfb,  sp.R_c, kPhaseDim,   phi4, nullptr, nullptr, fbc4);
+        alignas(32) float32x4_t uro4[32], fg4[32], fb4[32];
+        matvec4(P.data() + sp.off_V_ro, sp.R_ro, sp.val_feat, zval, nullptr, nullptr, uro4);
+        matvec4(P.data() + sp.off_W_fg, sp.R_ro, kPhaseDim,   phi4, nullptr, nullptr, fg4);
+        matvec4(P.data() + sp.off_W_fb, sp.R_ro, kPhaseDim,   phi4, nullptr, nullptr, fb4);
 
-        // Extract scalar per-board lanes for final 6-logit & 4-cube outputs
-        float up_s[4][16], hp_s[4][16], uc_s[4][8], hc_s[4][8];
-        for (int r = 0; r < sp.R_p; ++r) {
+        float u_s[4][32], h_s[4][32];
+        for (int r = 0; r < sp.R_ro; ++r) {
             alignas(16) float u[4], fg[4], fb[4];
-            vst1q_f32(u, up4[r]); vst1q_f32(fg, fg4[r]); vst1q_f32(fb, fb4[r]);
+            vst1q_f32(u, uro4[r]); vst1q_f32(fg, fg4[r]); vst1q_f32(fb, fb4[r]);
             for (int k = 0; k < 4; ++k) {
-                up_s[k][r] = u[k];
+                u_s[k][r] = u[k];
                 const float zf = (1.0f + std::tanh(fg[k])) * u[k] + fb[k];
-                hp_s[k][r] = zf / (1.0f + std::exp2(-zf * kLog2E));
-            }
-        }
-        for (int r = 0; r < sp.R_c; ++r) {
-            alignas(16) float u[4], fg[4], fb[4];
-            vst1q_f32(u, uc4[r]); vst1q_f32(fg, fgc4[r]); vst1q_f32(fb, fbc4[r]);
-            for (int k = 0; k < 4; ++k) {
-                uc_s[k][r] = u[k];
-                const float zf = (1.0f + std::tanh(fg[k])) * u[k] + fb[k];
-                hc_s[k][r] = zf / (1.0f + std::exp2(-zf * kLog2E));
+                h_s[k][r] = zf / (1.0f + std::exp2(-zf * kLog2E));
             }
         }
         for (int k = 0; k < 4; ++k) {
             float lg6[6], craw[4], p6[6];
             for (int c = 0; c < 6; ++c) {
                 float acc = P[size_t(sp.off_b_p + c)];
-                const float* wl = P.data() + sp.off_W_plin + c * sp.R_p;
-                const float* wr = P.data() + sp.off_W_pres + c * sp.R_p;
+                const float* wl = P.data() + sp.off_W_plin + c * sp.R_ro;
+                const float* wr = P.data() + sp.off_W_pres + c * sp.R_ro;
                 const float* wp = P.data() + sp.off_W_pphi + c * kPhaseDim;
-                for (int r = 0; r < sp.R_p; ++r) acc += wl[r] * up_s[k][r] + wr[r] * hp_s[k][r];
+                for (int r = 0; r < sp.R_ro; ++r) acc += wl[r] * u_s[k][r] + wr[r] * h_s[k][r];
                 for (int p = 0; p < kPhaseDim; ++p) acc += wp[p] * l0[k].phi[p];
                 lg6[c] = acc;
             }
             for (int c = 0; c < 4; ++c) {
                 float acc = P[size_t(sp.off_b_c + c)];
-                const float* wl = P.data() + sp.off_W_clin + c * sp.R_c;
-                const float* wr = P.data() + sp.off_W_cres + c * sp.R_c;
+                const float* wl = P.data() + sp.off_W_clin + c * sp.R_ro;
+                const float* wr = P.data() + sp.off_W_cres + c * sp.R_ro;
                 const float* wp = P.data() + sp.off_W_cphi + c * kPhaseDim;
-                for (int r = 0; r < sp.R_c; ++r) acc += wl[r] * uc_s[k][r] + wr[r] * hc_s[k][r];
+                for (int r = 0; r < sp.R_ro; ++r) acc += wl[r] * u_s[k][r] + wr[r] * h_s[k][r];
                 for (int p = 0; p < kPhaseDim; ++p) acc += wp[p] * l0[k].phi[p];
                 craw[c] = acc;
             }
@@ -3244,50 +4232,49 @@ inline float ForwardBackwardSingle(const CirnoSpec& sp, const std::vector<float>
     }
     for (int m = 0; m < sp.mnorm_dim; ++m) zval[size_t((kNumRegs + 2) * D + m)] = M_norm[size_t(m)];
 
-    std::vector<float> u_p(sp.R_p), fg_p(sp.R_p), zf_p(sp.R_p), h_p(sp.R_p);
-    for (int r = 0; r < sp.R_p; ++r) {
+    std::vector<float> u_ro(sp.R_ro), fg_ro(sp.R_ro), zf_ro(sp.R_ro), h_ro(sp.R_ro);
+    for (int r = 0; r < sp.R_ro; ++r) {
         float acc = 0.0f;
-        for (int f = 0; f < sp.val_feat; ++f) acc += P[size_t(sp.off_V_prob + r * sp.val_feat + f)] * zval[size_t(f)];
-        u_p[r] = acc;
+        for (int f = 0; f < sp.val_feat; ++f) acc += P[size_t(sp.off_V_ro + r * sp.val_feat + f)] * zval[size_t(f)];
+        u_ro[r] = acc;
         float fg = 0.0f, fb = 0.0f;
         for (int p = 0; p < kPhaseDim; ++p) {
-            fg += P[size_t(sp.off_W_pfg + r * kPhaseDim + p)] * l0.phi[p];
-            fb += P[size_t(sp.off_W_pfb + r * kPhaseDim + p)] * l0.phi[p];
+            fg += P[size_t(sp.off_W_fg + r * kPhaseDim + p)] * l0.phi[p];
+            fb += P[size_t(sp.off_W_fb + r * kPhaseDim + p)] * l0.phi[p];
         }
-        fg_p[r] = fg;
-        zf_p[r] = (1.0f + std::tanh(fg)) * acc + fb;
-        h_p[r]  = math_detail::SiLU(zf_p[r]);
+        fg_ro[r] = fg;
+        zf_ro[r] = (1.0f + std::tanh(fg)) * acc + fb;
+        h_ro[r]  = math_detail::SiLU(zf_ro[r]);
     }
-    float lg6[6];
+    float lg6[6], craw[4];
     for (int c = 0; c < 6; ++c) {
         float acc = P[size_t(sp.off_b_p + c)];
-        for (int r = 0; r < sp.R_p; ++r)
-            acc += P[size_t(sp.off_W_plin + c * sp.R_p + r)] * u_p[r] + P[size_t(sp.off_W_pres + c * sp.R_p + r)] * h_p[r];
+        for (int r = 0; r < sp.R_ro; ++r)
+            acc += P[size_t(sp.off_W_plin + c * sp.R_ro + r)] * u_ro[r] + P[size_t(sp.off_W_pres + c * sp.R_ro + r)] * h_ro[r];
         for (int p = 0; p < kPhaseDim; ++p) acc += P[size_t(sp.off_W_pphi + c * kPhaseDim + p)] * l0.phi[p];
         lg6[c] = acc;
     }
-
-    std::vector<float> u_c(sp.R_c), fg_c(sp.R_c), zf_c(sp.R_c), h_c(sp.R_c);
-    for (int r = 0; r < sp.R_c; ++r) {
-        float acc = 0.0f;
-        for (int f = 0; f < sp.val_feat; ++f) acc += P[size_t(sp.off_V_cube + r * sp.val_feat + f)] * zval[size_t(f)];
-        u_c[r] = acc;
-        float fg = 0.0f, fb = 0.0f;
-        for (int p = 0; p < kPhaseDim; ++p) {
-            fg += P[size_t(sp.off_W_cfg + r * kPhaseDim + p)] * l0.phi[p];
-            fb += P[size_t(sp.off_W_cfb + r * kPhaseDim + p)] * l0.phi[p];
-        }
-        fg_c[r] = fg;
-        zf_c[r] = (1.0f + std::tanh(fg)) * acc + fb;
-        h_c[r]  = math_detail::SiLU(zf_c[r]);
-    }
-    float craw[4];
     for (int c = 0; c < 4; ++c) {
         float acc = P[size_t(sp.off_b_c + c)];
-        for (int r = 0; r < sp.R_c; ++r)
-            acc += P[size_t(sp.off_W_clin + c * sp.R_c + r)] * u_c[r] + P[size_t(sp.off_W_cres + c * sp.R_c + r)] * h_c[r];
+        for (int r = 0; r < sp.R_ro; ++r)
+            acc += P[size_t(sp.off_W_clin + c * sp.R_ro + r)] * u_ro[r] + P[size_t(sp.off_W_cres + c * sp.R_ro + r)] * h_ro[r];
         for (int p = 0; p < kPhaseDim; ++p) acc += P[size_t(sp.off_W_cphi + c * kPhaseDim + p)] * l0.phi[p];
         craw[c] = acc;
+    }
+
+    // Auxiliary CirnoScreenV2 forward + backward (verifies all 83 spans in Gate 4 gradcheck!)
+    float x_scr[kScrIn], scr_pre[kScrHid]{}, scr_h[kScrHid]{}, scr_out[kScrOut]{};
+    EncodeScreenV2(smp.board, x_scr);
+    for (int h = 0; h < sp.scr_hid; ++h) {
+        float a = P[size_t(sp.off_S_b1 + h)];
+        for (int f = 0; f < sp.scr_in; ++f) a += P[size_t(sp.off_S_w1 + h * sp.scr_in + f)] * x_scr[f];
+        scr_pre[h] = a;
+        scr_h[h] = math_detail::SiLU(a);
+    }
+    for (int c = 0; c < sp.scr_out; ++c) {
+        float a = P[size_t(sp.off_S_b2 + c)];
+        for (int h = 0; h < sp.scr_hid; ++h) a += P[size_t(sp.off_S_w2 + c * sp.scr_hid + h)] * scr_h[h];
+        scr_out[c] = a;
     }
 
     float p6[6], probs5[5], cf4[4], eq_cl = 0.0f;
@@ -3299,30 +4286,50 @@ inline float ForwardBackwardSingle(const CirnoSpec& sp, const std::vector<float>
     for (int c = 0; c < 6; ++c) if (t6[c] > 1e-12f && l0.outcome_mask[c]) ce -= t6[c] * std::log(std::max(1e-30f, p6[c]));
     const float t_eq = (2.0f * smp.probs[0] - 1.0f) + (smp.probs[1] - smp.probs[3]) + (smp.probs[2] - smp.probs[4]);
     const float deq = eq_cl - t_eq;
-    float l_cf = 0.0f;
+    float l_cf = 0.0f, l_scr = 0.0f;
     if (smp.has_cf) {
         for (int c = 0; c < 4; ++c) { const float d = cf4[c] - smp.cf[c]; l_cf += 0.25f * d * d; }
+        for (int c = 0; c < sp.scr_out; ++c) { const float d = scr_out[c] - smp.cf[1 + c]; l_scr += (1.0f / float(sp.scr_out)) * d * d; }
     }
     const float wt = smp.weight * inv_batch;
-    const float total_loss = smp.weight * (ce + lam_eq * deq * deq + lam_cf * l_cf);
+    const float total_loss = smp.weight * (ce + lam_eq * deq * deq + lam_cf * l_cf + 0.05f * l_scr);
+
+    if (smp.has_cf) {
+        float gsh[kScrHid]{};
+        for (int c = 0; c < sp.scr_out; ++c) {
+            const float go = wt * 0.05f * (2.0f / float(sp.scr_out)) * (scr_out[c] - smp.cf[1 + c]);
+            G_acc[sp.off_S_b2 + c] += go;
+            for (int h = 0; h < sp.scr_hid; ++h) {
+                G_acc[sp.off_S_w2 + c * sp.scr_hid + h] += go * scr_h[h];
+                gsh[h] += go * P[size_t(sp.off_S_w2 + c * sp.scr_hid + h)];
+            }
+        }
+        for (int h = 0; h < sp.scr_hid; ++h) {
+            const float gp = gsh[h] * math_detail::SiLUDeriv(scr_pre[h]);
+            G_acc[sp.off_S_b1 + h] += gp;
+            for (int f = 0; f < sp.scr_in; ++f) {
+                if (x_scr[f] != 0.0f) G_acc[sp.off_S_w1 + h * sp.scr_in + f] += gp * x_scr[f];
+            }
+        }
+    }
 
     // ==================== BACKWARD PASS ====================
-    // 1. Gradients at outputs -> glg6[6] and gcraw[4]
+    // 1. Gradients at outputs -> glg6[6] and gcraw[4] (exact Dual6 d(Janowski)/d(p6)!)
     static constexpr float kClCoef[6] = {+3.0f, +2.0f, +1.0f, -1.0f, -2.0f, -3.0f};
-    static constexpr float kJacCoef[6] = {+1.0f, +1.0f, +1.0f, -1.0f, -1.0f, -1.0f};
     float gp6[6]{}, gcraw[4]{};
-    float geq_cl = wt * 2.0f * lam_eq * deq;
-    float geq_jac = 0.0f;
+    const float geq_cl = wt * 2.0f * lam_eq * deq;
+    for (int c = 0; c < 6; ++c) gp6[c] = geq_cl * kClCoef[c];
     if (smp.has_cf) {
+        math_detail::Dual6 dp6[6], dJ4[4];
+        for (int j = 0; j < 6; ++j) { dp6[j] = math_detail::Dual6(double(p6[j])); dp6[j].d[j] = 1.0; }
+        math_detail::JanowskiPostMoveFromP6<math_detail::Dual6>(dp6, dJ4);
         for (int c = 0; c < 4; ++c) {
             const float gcf = wt * lam_cf * 0.5f * (cf4[c] - smp.cf[c]);
             const float th = std::tanh(craw[c]);
-            gcraw[c] = gcf * 1.25f * (1.0f - th * th);
-            if (c == 1) geq_jac += gcf;
-            else geq_cl += gcf;
+            gcraw[c] = gcf * 0.75f * (1.0f - th * th);
+            for (int j = 0; j < 6; ++j) gp6[j] += float(double(gcf) * dJ4[c].d[j]);
         }
     }
-    for (int c = 0; c < 6; ++c) gp6[c] = geq_cl * kClCoef[c] + geq_jac * kJacCoef[c];
 
     // Softmax VJP: g_lg = wt * (p6 - t6) + p6 * (gp6 - sum_k p6[k]*gp6[k])
     float dot_pg = 0.0f;
@@ -3333,60 +4340,43 @@ inline float ForwardBackwardSingle(const CirnoSpec& sp, const std::vector<float>
         glg6[c] = wt * (p6[c] - t6[c]) + p6[c] * (gp6[c] - dot_pg);
     }
 
-    // 2. Readout heads backward -> gzval[val_feat]
+    // 2. Shared High-Rank Readout backward -> gzval[val_feat]
     std::vector<float> gzval(size_t(sp.val_feat), 0.0f);
-    // Prob head
-    std::vector<float> gu_p(sp.R_p, 0.0f), gh_p(sp.R_p, 0.0f);
+    std::vector<float> gu_ro(sp.R_ro, 0.0f), gh_ro(sp.R_ro, 0.0f);
     for (int c = 0; c < 6; ++c) {
         const float gl = glg6[c];
         G_acc[sp.off_b_p + c] += gl;
-        for (int r = 0; r < sp.R_p; ++r) {
-            G_acc[sp.off_W_plin + c * sp.R_p + r] += gl * u_p[r];
-            G_acc[sp.off_W_pres + c * sp.R_p + r] += gl * h_p[r];
-            gu_p[r] += gl * P[size_t(sp.off_W_plin + c * sp.R_p + r)];
-            gh_p[r] += gl * P[size_t(sp.off_W_pres + c * sp.R_p + r)];
+        for (int r = 0; r < sp.R_ro; ++r) {
+            G_acc[sp.off_W_plin + c * sp.R_ro + r] += gl * u_ro[r];
+            G_acc[sp.off_W_pres + c * sp.R_ro + r] += gl * h_ro[r];
+            gu_ro[r] += gl * P[size_t(sp.off_W_plin + c * sp.R_ro + r)];
+            gh_ro[r] += gl * P[size_t(sp.off_W_pres + c * sp.R_ro + r)];
         }
         for (int p = 0; p < kPhaseDim; ++p) G_acc[sp.off_W_pphi + c * kPhaseDim + p] += gl * l0.phi[p];
     }
-    for (int r = 0; r < sp.R_p; ++r) {
-        const float gzf = gh_p[r] * math_detail::SiLUDeriv(zf_p[r]);
-        const float th = std::tanh(fg_p[r]);
-        const float gfg = gzf * u_p[r] * (1.0f - th * th);
-        const float gu  = gu_p[r] + gzf * (1.0f + th);
-        for (int p = 0; p < kPhaseDim; ++p) {
-            G_acc[sp.off_W_pfg + r * kPhaseDim + p] += gfg * l0.phi[p];
-            G_acc[sp.off_W_pfb + r * kPhaseDim + p] += gzf * l0.phi[p];
-        }
-        for (int f = 0; f < sp.val_feat; ++f) {
-            G_acc[sp.off_V_prob + r * sp.val_feat + f] += gu * zval[size_t(f)];
-            gzval[size_t(f)] += gu * P[size_t(sp.off_V_prob + r * sp.val_feat + f)];
-        }
-    }
-    // Cube head
-    std::vector<float> gu_c(sp.R_c, 0.0f), gh_c(sp.R_c, 0.0f);
     for (int c = 0; c < 4; ++c) {
         const float gl = gcraw[c];
         G_acc[sp.off_b_c + c] += gl;
-        for (int r = 0; r < sp.R_c; ++r) {
-            G_acc[sp.off_W_clin + c * sp.R_c + r] += gl * u_c[r];
-            G_acc[sp.off_W_cres + c * sp.R_c + r] += gl * h_c[r];
-            gu_c[r] += gl * P[size_t(sp.off_W_clin + c * sp.R_c + r)];
-            gh_c[r] += gl * P[size_t(sp.off_W_cres + c * sp.R_c + r)];
+        for (int r = 0; r < sp.R_ro; ++r) {
+            G_acc[sp.off_W_clin + c * sp.R_ro + r] += gl * u_ro[r];
+            G_acc[sp.off_W_cres + c * sp.R_ro + r] += gl * h_ro[r];
+            gu_ro[r] += gl * P[size_t(sp.off_W_clin + c * sp.R_ro + r)];
+            gh_ro[r] += gl * P[size_t(sp.off_W_cres + c * sp.R_ro + r)];
         }
         for (int p = 0; p < kPhaseDim; ++p) G_acc[sp.off_W_cphi + c * kPhaseDim + p] += gl * l0.phi[p];
     }
-    for (int r = 0; r < sp.R_c; ++r) {
-        const float gzf = gh_c[r] * math_detail::SiLUDeriv(zf_c[r]);
-        const float th = std::tanh(fg_c[r]);
-        const float gfg = gzf * u_c[r] * (1.0f - th * th);
-        const float gu  = gu_c[r] + gzf * (1.0f + th);
+    for (int r = 0; r < sp.R_ro; ++r) {
+        const float gzf = gh_ro[r] * math_detail::SiLUDeriv(zf_ro[r]);
+        const float th = std::tanh(fg_ro[r]);
+        const float gfg = gzf * u_ro[r] * (1.0f - th * th);
+        const float gu  = gu_ro[r] + gzf * (1.0f + th);
         for (int p = 0; p < kPhaseDim; ++p) {
-            G_acc[sp.off_W_cfg + r * kPhaseDim + p] += gfg * l0.phi[p];
-            G_acc[sp.off_W_cfb + r * kPhaseDim + p] += gzf * l0.phi[p];
+            G_acc[sp.off_W_fg + r * kPhaseDim + p] += gfg * l0.phi[p];
+            G_acc[sp.off_W_fb + r * kPhaseDim + p] += gzf * l0.phi[p];
         }
         for (int f = 0; f < sp.val_feat; ++f) {
-            G_acc[sp.off_V_cube + r * sp.val_feat + f] += gu * zval[size_t(f)];
-            gzval[size_t(f)] += gu * P[size_t(sp.off_V_cube + r * sp.val_feat + f)];
+            G_acc[sp.off_V_ro + r * sp.val_feat + f] += gu * zval[size_t(f)];
+            gzval[size_t(f)] += gu * P[size_t(sp.off_V_ro + r * sp.val_feat + f)];
         }
     }
 

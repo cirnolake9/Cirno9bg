@@ -59,8 +59,7 @@ constexpr int kDhid     = 48;
 constexpr int kRaxM     = 12;
 constexpr int kDhidM    = 32;
 constexpr int kValFeat  = 592;
-constexpr int kRp       = 8;
-constexpr int kRc       = 4;
+constexpr int kRro      = 18;
 constexpr int kSmStride = 82;  // +2 halfs = 4B shift -> zero SMEM bank conflicts
 
 // -----------------------------------------------------------------------------
@@ -131,20 +130,16 @@ struct DeviceWeights {
     float m_Qout[kD * kRaxM];
     float m_bout[kD];
 
-    // Decoupled Thin Probability & Cubeful Readouts
-    float V_prob[kRp * kValFeat];
-    float W_pfg[kRp * kPhaseDim];
-    float W_pfb[kRp * kPhaseDim];
-    float W_plin[6 * kRp];
-    float W_pres[6 * kRp];
+    // v13 Shared High-Rank Readout (R_ro = 9)
+    float V_ro[kRro * kValFeat];
+    float W_fg[kRro * kPhaseDim];
+    float W_fb[kRro * kPhaseDim];
+    float W_plin[6 * kRro];
+    float W_pres[6 * kRro];
     float W_pphi[6 * kPhaseDim];
     float b_p[6];
-
-    float V_cube[kRc * kValFeat];
-    float W_cfg[kRc * kPhaseDim];
-    float W_cfb[kRc * kPhaseDim];
-    float W_clin[4 * kRc];
-    float W_cres[4 * kRc];
+    float W_clin[4 * kRro];
+    float W_cres[4 * kRro];
     float W_cphi[4 * kPhaseDim];
     float b_c[4];
 };
@@ -443,8 +438,27 @@ __global__ void k_cirno_l0_embed_ptx(
         for (int off = 16; off >= 1; off >>= 1) x = max(x, __shfl_xor_sync(0xFFFFFFFFu, x, off));
         return x;
     };
+    auto warp_min = [](int x) {
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) x = min(x, __shfl_xor_sync(0xFFFFFFFFu, x, off));
+        return x;
+    };
     const int my_max_p = warp_max(my_plen);
     const int op_max_p = warp_max(op_plen);
+    const int op_p_front = warp_max((is_pt && op_plen >= 3) ? lane : 0);
+    const int my_p_front = warp_min((is_pt && my_plen >= 3) ? lane : 25);
+    const int my_out_h   = warp_sum((lane >= 7 && lane <= 25) ? mc : 0);
+    const int op_out_h   = warp_sum((lane <= 18) ? oc : 0);
+    const int my_xov     = warp_sum((lane == 25) ? (mc * 4) : (is_pt ? mc * ((lane - 1) / 6) : 0));
+    const int op_xov     = warp_sum((lane == 0)  ? (oc * 4) : (is_pt ? oc * ((24 - lane) / 6) : 0));
+    const int my_gaps    = warp_sum((lane >= 1 && lane <= 6  && mc == 0 && lane < my_max_pt) ? 1 : 0);
+    const int op_gaps    = warp_sum((lane >= 19 && lane <= 24 && oc == 0 && lane > op_min_pt) ? 1 : 0);
+    const int my_trapped = (op_p_front > 0)  ? warp_sum((lane <= 25 && lane > op_p_front) ? mc : 0) : 0;
+    const int op_trapped = (my_p_front < 25) ? warp_sum((lane <= 24 && lane < my_p_front) ? oc : 0) : 0;
+    const int my_in_oh_c = warp_sum((lane >= 19 && lane <= 25) ? mc : 0);
+    const int op_in_mh_c = warp_sum((lane <= 6) ? oc : 0);
+    const int my_bl_cnt  = __popc(my_blot);
+    const int op_bl_cnt  = __popc(op_blot);
     const int my_hc = __popc(my_made & 0x7Eu);
     const int op_hc = __popc(op_made & 0x01F80000u);
 
@@ -588,6 +602,30 @@ __global__ void k_cirno_l0_embed_ptx(
         case 31: ph = fmaxf(-1.0f, fminf(1.0f, float(my_wst - op_wst) * (1.0f / 30.0f))); break;
     }
     phi_out[b_idx * kPhaseDim + lane] = ph;
+    if (lane < 16) {
+        const float keith_my = float(my_pips + my_kp);
+        const float keith_op = float(op_pips + op_kp);
+        float ph2 = 0.0f;
+        switch (lane) {
+            case 0:  ph2 = fmaxf(-1.0f, fminf(1.0f, float(op_pips - my_pips) * ptx_rsqrt(float(my_pips + op_pips) + 4.0f) * 0.2f)); break;
+            case 1:  ph2 = fmaxf(-1.0f, fminf(1.0f, (keith_op - keith_my) * ptx_rsqrt(keith_my + keith_op + 4.0f) * 0.2f)); break;
+            case 2:  ph2 = ((my_on & 1) != 0) ? 1.0f : -1.0f; break;
+            case 3:  ph2 = ((op_on & 1) != 0) ? 1.0f : -1.0f; break;
+            case 4:  ph2 = float(my_out_h) * (1.0f / 15.0f); break;
+            case 5:  ph2 = float(op_out_h) * (1.0f / 15.0f); break;
+            case 6:  ph2 = fminf(1.0f, float(my_xov) * (1.0f / 30.0f)); break;
+            case 7:  ph2 = fminf(1.0f, float(op_xov) * (1.0f / 30.0f)); break;
+            case 8:  ph2 = float(my_gaps) * (1.0f / 6.0f); break;
+            case 9:  ph2 = float(op_gaps) * (1.0f / 6.0f); break;
+            case 10: ph2 = fminf(1.0f, float(my_trapped) * 0.2f); break;
+            case 11: ph2 = fminf(1.0f, float(op_trapped) * 0.2f); break;
+            case 12: ph2 = fminf(1.0f, float(my_in_oh_c) * 0.2f); break;
+            case 13: ph2 = fminf(1.0f, float(op_in_mh_c) * 0.2f); break;
+            case 14: ph2 = fminf(1.0f, float(my_bl_cnt) * 0.2f); break;
+            case 15: ph2 = fminf(1.0f, float(op_bl_cnt) * 0.2f); break;
+        }
+        phi_out[b_idx * kPhaseDim + 32 + lane] = ph2;
+    }
     if (lane == 0) {
         omask_out[b_idx * 8 + 0] = (op_off == 0 && op_in_mh) ? 1 : 0;
         omask_out[b_idx * 8 + 1] = (op_off == 0) ? 1 : 0;
@@ -1174,29 +1212,26 @@ __global__ void k_cirno_macro_readout_ptx(
     }
     __syncthreads();
 
-    // 4. Thin Decoupled Readouts (12 coordinates total: 8 prob + 4 cube, 16 threads/coord!)
-    __shared__ float s_up[kRp], s_hp[kRp], s_uc[kRc], s_hc[kRc];
-    if (tid < (kRp + kRc) * 16) {
-        const int coord = tid >> 4; // 0..11
-        const int sub   = tid & 15; // 0..15
-        const bool is_c = (coord >= kRp);
-        const int r     = is_c ? (coord - kRp) : coord;
-        const float* vw = is_c ? (W->V_cube + r * kValFeat) : (W->V_prob + r * kValFeat);
+    // 4. v14 Shared High-Rank Readout (18 coordinates x 8 threads/coord = 144 active threads!)
+    __shared__ float s_uro[kRro], s_hro[kRro];
+    if (tid < kRro * 8) {
+        const int r   = tid >> 3; // 0..17
+        const int sub = tid & 7;  // 0..7
+        const float* vw = W->V_ro + r * kValFeat;
         float acc = 0.0f;
-        for (int f = sub; f < kValFeat; f += 16) acc = fmaf(vw[f], s_zval[f], acc);
+        for (int f = sub; f < kValFeat; f += 8) acc = fmaf(vw[f], s_zval[f], acc);
         #pragma unroll
-        for (int off = 8; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        for (int off = 4; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
         if (sub == 0) {
-            const float* wfg = is_c ? (W->W_cfg + r * kPhaseDim) : (W->W_pfg + r * kPhaseDim);
-            const float* wfb = is_c ? (W->W_cfb + r * kPhaseDim) : (W->W_pfb + r * kPhaseDim);
+            const float* wfg = W->W_fg + r * kPhaseDim;
+            const float* wfb = W->W_fb + r * kPhaseDim;
             float fg = 0.0f, fb = 0.0f;
             for (int p = 0; p < kPhaseDim; ++p) {
                 fg = fmaf(wfg[p], s_phi[p], fg);
                 fb = fmaf(wfb[p], s_phi[p], fb);
             }
-            const float hval = ptx_silu(fmaf(1.0f + tanhf(fg), acc, fb));
-            if (is_c) { s_uc[r] = acc; s_hc[r] = hval; }
-            else      { s_up[r] = acc; s_hp[r] = hval; }
+            s_uro[r] = acc;
+            s_hro[r] = ptx_silu(fmaf(1.0f + tanhf(fg), acc, fb));
         }
     }
     __syncthreads();
@@ -1205,15 +1240,15 @@ __global__ void k_cirno_macro_readout_ptx(
         float lg6[6], craw[4];
         for (int c = 0; c < 6; ++c) {
             float acc = W->b_p[c];
-            for (int r = 0; r < kRp; ++r)
-                acc = fmaf(W->W_plin[c * kRp + r], s_up[r], fmaf(W->W_pres[c * kRp + r], s_hp[r], acc));
+            for (int r = 0; r < kRro; ++r)
+                acc = fmaf(W->W_plin[c * kRro + r], s_uro[r], fmaf(W->W_pres[c * kRro + r], s_hro[r], acc));
             for (int p = 0; p < kPhaseDim; ++p) acc = fmaf(W->W_pphi[c * kPhaseDim + p], s_phi[p], acc);
             lg6[c] = acc;
         }
         for (int c = 0; c < 4; ++c) {
             float acc = W->b_c[c];
-            for (int r = 0; r < kRc; ++r)
-                acc = fmaf(W->W_clin[c * kRc + r], s_uc[r], fmaf(W->W_cres[c * kRc + r], s_hc[r], acc));
+            for (int r = 0; r < kRro; ++r)
+                acc = fmaf(W->W_clin[c * kRro + r], s_uro[r], fmaf(W->W_cres[c * kRro + r], s_hro[r], acc));
             for (int p = 0; p < kPhaseDim; ++p) acc = fmaf(W->W_cphi[c * kPhaseDim + p], s_phi[p], acc);
             craw[c] = acc;
         }
@@ -1233,11 +1268,33 @@ __global__ void k_cirno_macro_readout_ptx(
         ev.probs[3] = p6[4] + p6[5];
         ev.probs[4] = p6[5];
         ev.cl_equity = (2.0f * ev.probs[0] - 1.0f) + (ev.probs[1] - ev.probs[3]) + (ev.probs[2] - ev.probs[4]);
-        const float eq_jac = 2.0f * ev.probs[0] - 1.0f;
-        ev.cf[0] = ev.cl_equity + 1.25f * tanhf(craw[0]);
-        ev.cf[1] = eq_jac       + 1.25f * tanhf(craw[1]);
-        ev.cf[2] = ev.cl_equity + 1.25f * tanhf(craw[2]);
-        ev.cf[3] = ev.cl_equity + 1.25f * tanhf(craw[3]);
+        // v12: Zero-parameter closed-form Janowski baseline (x = 0.68) + bounded volatility vig residual
+        const float pw = fminf(1.0f - 1e-6f, fmaxf(1e-6f, ev.probs[0]));
+        const float pl = 1.0f - pw;
+        const float gw = ev.probs[1], bw = ev.probs[2], gl = ev.probs[3], bl = ev.probs[4];
+        const float ow = pl;
+        const float W = 1.0f + (gl + bl) / pl;
+        const float L = 1.0f + (gw + bw) / pw;
+        const float eq_cl_opp  = (2.0f * ow - 1.0f) + (gl - gw) + (bl - bw);
+        const float eq_jac_opp =  2.0f * ow - 1.0f;
+        const float a = (L - 0.5f) / (L + 1.0f);
+        const float b = (W - 0.5f) / (W + 1.0f);
+        const float CP = (1.0f - b) / fmaxf(1e-4f, 1.0f - a * b);
+        const float TP = a * CP;
+        const float lin_c = -1.0f + 2.0f * (ow - TP) / fmaxf(1e-4f, CP - TP);
+        const float live0 = (ow >= CP) ? fmaxf(1.0f, eq_cl_opp) : ((ow <= TP) ? fminf(-1.0f, eq_cl_opp) : lin_c);
+        const float live1 = (ow >= CP) ? 1.0f                   : ((ow <= TP) ? -1.0f                   : lin_c);
+        const float live2 = (ow <= TP) ? fminf(-1.0f, eq_cl_opp) : (W - ((1.0f - ow) / fmaxf(1e-4f, 1.0f - TP)) * (1.0f + W));
+        const float live3 = (ow >= CP) ? fmaxf(1.0f, eq_cl_opp) : (-L + (ow / fmaxf(1e-4f, CP)) * (1.0f + L));
+        const float nd_c0 = 0.32f * eq_cl_opp  + 0.68f * live0;
+        const float nd_c1 = 0.32f * eq_jac_opp + 0.68f * live1;
+        const float nd_c2 = 0.32f * eq_cl_opp  + 0.68f * live2;
+        const float nd_c3 = 0.32f * eq_cl_opp  + 0.68f * live3;
+        const float dt_cap = fminf(2.0f * nd_c2, 1.0f);
+        ev.cf[0] = -fmaxf(nd_c0, dt_cap) + 0.75f * tanhf(craw[0]);
+        ev.cf[1] = -fmaxf(nd_c1, dt_cap) + 0.75f * tanhf(craw[1]);
+        ev.cf[2] = -nd_c2                + 0.75f * tanhf(craw[2]);
+        ev.cf[3] = -fmaxf(nd_c3, dt_cap) + 0.75f * tanhf(craw[3]);
         out_eval[b_idx] = ev;
     }
 }
@@ -1339,17 +1396,13 @@ public:
         std::memcpy(hw->m_Qout, P.data() + sp.off_m_qout, sizeof(hw->m_Qout));
         std::memcpy(hw->m_bout, P.data() + sp.off_m_bout, sizeof(hw->m_bout));
 
-        std::memcpy(hw->V_prob, P.data() + sp.off_V_prob, sizeof(hw->V_prob));
-        std::memcpy(hw->W_pfg,  P.data() + sp.off_W_pfg,  sizeof(hw->W_pfg));
-        std::memcpy(hw->W_pfb,  P.data() + sp.off_W_pfb,  sizeof(hw->W_pfb));
+        std::memcpy(hw->V_ro,   P.data() + sp.off_V_ro,   sizeof(hw->V_ro));
+        std::memcpy(hw->W_fg,   P.data() + sp.off_W_fg,   sizeof(hw->W_fg));
+        std::memcpy(hw->W_fb,   P.data() + sp.off_W_fb,   sizeof(hw->W_fb));
         std::memcpy(hw->W_plin, P.data() + sp.off_W_plin, sizeof(hw->W_plin));
         std::memcpy(hw->W_pres, P.data() + sp.off_W_pres, sizeof(hw->W_pres));
         std::memcpy(hw->W_pphi, P.data() + sp.off_W_pphi, sizeof(hw->W_pphi));
         std::memcpy(hw->b_p,    P.data() + sp.off_b_p,    sizeof(hw->b_p));
-
-        std::memcpy(hw->V_cube, P.data() + sp.off_V_cube, sizeof(hw->V_cube));
-        std::memcpy(hw->W_cfg,  P.data() + sp.off_W_cfg,  sizeof(hw->W_cfg));
-        std::memcpy(hw->W_cfb,  P.data() + sp.off_W_cfb,  sizeof(hw->W_cfb));
         std::memcpy(hw->W_clin, P.data() + sp.off_W_clin, sizeof(hw->W_clin));
         std::memcpy(hw->W_cres, P.data() + sp.off_W_cres, sizeof(hw->W_cres));
         std::memcpy(hw->W_cphi, P.data() + sp.off_W_cphi, sizeof(hw->W_cphi));

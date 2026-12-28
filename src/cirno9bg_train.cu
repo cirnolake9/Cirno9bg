@@ -59,8 +59,7 @@ constexpr int kDhid    = 48;
 constexpr int kRaxM    = 12;
 constexpr int kDhidM   = 32;
 constexpr int kValFeat = 592;
-constexpr int kRp      = 8;
-constexpr int kRc      = 4;
+constexpr int kRro     = 18;
 constexpr int kEmRank  = 8;
 
 struct BinaryBgHeader {
@@ -107,8 +106,9 @@ struct ParamOffs {
     int off_m_ebias, off_m_eU, off_m_eV, off_m_beta, off_m_oma, off_m_gama;
     int off_m_pin, off_m_pphi, off_m_wup, off_m_bup, off_m_wdn, off_m_bdn;
     int off_m_qout, off_m_bout, off_m_omm, off_m_gamm;
-    int off_V_prob, off_W_pfg, off_W_pfb, off_W_plin, off_W_pres, off_W_pphi, off_b_p;
-    int off_V_cube, off_W_cfg, off_W_cfb, off_W_clin, off_W_cres, off_W_cphi, off_b_c;
+    int off_V_ro, off_W_fg, off_W_fb;
+    int off_W_plin, off_W_pres, off_W_pphi, off_b_p;
+    int off_W_clin, off_W_cres, off_W_cphi, off_b_c;
 };
 
 inline ParamOffs MakeOffs(const CirnoSpec& sp) {
@@ -126,9 +126,8 @@ inline ParamOffs MakeOffs(const CirnoSpec& sp) {
     o.off_m_wdn = sp.off_m_wdn; o.off_m_bdn = sp.off_m_bdn;
     o.off_m_qout = sp.off_m_qout; o.off_m_bout = sp.off_m_bout;
     o.off_m_omm = sp.off_m_omm; o.off_m_gamm = sp.off_m_gamm;
-    o.off_V_prob = sp.off_V_prob; o.off_W_pfg = sp.off_W_pfg; o.off_W_pfb = sp.off_W_pfb;
+    o.off_V_ro = sp.off_V_ro; o.off_W_fg = sp.off_W_fg; o.off_W_fb = sp.off_W_fb;
     o.off_W_plin = sp.off_W_plin; o.off_W_pres = sp.off_W_pres; o.off_W_pphi = sp.off_W_pphi; o.off_b_p = sp.off_b_p;
-    o.off_V_cube = sp.off_V_cube; o.off_W_cfg = sp.off_W_cfg; o.off_W_cfb = sp.off_W_cfb;
     o.off_W_clin = sp.off_W_clin; o.off_W_cres = sp.off_W_cres; o.off_W_cphi = sp.off_W_cphi; o.off_b_c = sp.off_b_c;
     return o;
 }
@@ -853,11 +852,69 @@ struct MacroSmem {
     float s_Mqk[kH][9], s_Emac[kH][36], s_beta[kH], s_coma[kH], s_gama[kH], s_comm[kH], s_gamm[kH];
     float s_gMcur[kNumRegs][kD], s_gMmid[kNumRegs][kD], s_gM0[kNumRegs][kD], s_gMraw[kNumRegs][kD], s_gMglb[kD];
     float s_gzval[kValFeat];
-    float s_up_r[kRp], s_fgp[kRp], s_zfp[kRp], s_hp_r[kRp], s_gup_r[kRp];
-    float s_uc_r[kRc], s_fgc[kRc], s_zfc[kRc], s_hc_r[kRc], s_guc_r[kRc];
+    float s_uro_r[kRro], s_fg_r[kRro], s_zf_r[kRro], s_hro_r[kRro], s_guro_r[kRro];
     float s_gax_phi[kRaxM], s_gm_Emac[kH][36], s_gm_Mqk[kH][9];
     float s_gBm[kNumRegs][kD], s_gdn[kNumRegs][kRaxM], s_ghid[kNumRegs][kDhidM], s_gax[kNumRegs][kRaxM];
 };
+
+struct Dual6Dev {
+    float v;
+    float d[6];
+    __device__ __forceinline__ Dual6Dev() : v(0.0f) { for (int i=0;i<6;++i) d[i]=0.0f; }
+    __device__ __forceinline__ explicit Dual6Dev(float x) : v(x) { for (int i=0;i<6;++i) d[i]=0.0f; }
+    __device__ __forceinline__ Dual6Dev operator+(const Dual6Dev& o) const {
+        Dual6Dev r(v + o.v); for (int i=0;i<6;++i) r.d[i] = d[i] + o.d[i]; return r;
+    }
+    __device__ __forceinline__ Dual6Dev operator-(const Dual6Dev& o) const {
+        Dual6Dev r(v - o.v); for (int i=0;i<6;++i) r.d[i] = d[i] - o.d[i]; return r;
+    }
+    __device__ __forceinline__ Dual6Dev operator*(const Dual6Dev& o) const {
+        Dual6Dev r(v * o.v); for (int i=0;i<6;++i) r.d[i] = d[i] * o.v + v * o.d[i]; return r;
+    }
+    __device__ __forceinline__ Dual6Dev operator/(const Dual6Dev& o) const {
+        const float inv = 1.0f / o.v;
+        Dual6Dev r(v * inv);
+        for (int i=0;i<6;++i) r.d[i] = (d[i] * o.v - v * o.d[i]) * (inv * inv);
+        return r;
+    }
+};
+__device__ __forceinline__ Dual6Dev d_jmax(const Dual6Dev& a, const Dual6Dev& b) { return (a.v >= b.v) ? a : b; }
+__device__ __forceinline__ Dual6Dev d_jmin(const Dual6Dev& a, const Dual6Dev& b) { return (a.v <= b.v) ? a : b; }
+__device__ __forceinline__ Dual6Dev d_jclamp(const Dual6Dev& x, const Dual6Dev& lo, const Dual6Dev& hi) {
+    return (x.v < lo.v) ? lo : ((x.v > hi.v) ? hi : x);
+}
+__device__ __forceinline__ void d_janowski_post_move_dual(const float p6_f[6], Dual6Dev J4[4]) {
+    Dual6Dev p6[6];
+    for (int i = 0; i < 6; ++i) { p6[i] = Dual6Dev(p6_f[i]); p6[i].d[i] = 1.0f; }
+    const Dual6Dev zero(0.0f), one(1.0f), two(2.0f), half(0.5f), neg1(-1.0f);
+    const Dual6Dev eps(1e-6f), tiny(1e-4f), x(0.68f), mx(0.32f);
+    Dual6Dev pw = d_jclamp(p6[0] + p6[1] + p6[2], eps, one - eps);
+    Dual6Dev pl = one - pw;
+    Dual6Dev gw = p6[0] + p6[1], bw = p6[0], gl = p6[4] + p6[5], bl = p6[5];
+    Dual6Dev ow = pl;
+    Dual6Dev W = one + (gl + bl) / pl;
+    Dual6Dev L = one + (gw + bw) / pw;
+    Dual6Dev eq_cl_opp = (two * ow - one) + (gl - gw) + (bl - bw);
+    Dual6Dev eq_jac_opp = two * ow - one;
+    Dual6Dev a = (L - half) / (L + one);
+    Dual6Dev b = (W - half) / (W + one);
+    Dual6Dev CP = (one - b) / d_jmax(tiny, one - a * b);
+    Dual6Dev TP = a * CP;
+    Dual6Dev lin_c = neg1 + two * (ow - TP) / d_jmax(tiny, CP - TP);
+    Dual6Dev live0 = (ow.v >= CP.v) ? d_jmax(one, eq_cl_opp) : ((ow.v <= TP.v) ? d_jmin(neg1, eq_cl_opp) : lin_c);
+    Dual6Dev live1 = (ow.v >= CP.v) ? one                    : ((ow.v <= TP.v) ? neg1                    : lin_c);
+    Dual6Dev live2 = (ow.v <= TP.v) ? d_jmin(neg1, eq_cl_opp) : (W - ((one - ow) / d_jmax(tiny, one - TP)) * (one + W));
+    Dual6Dev live3 = (ow.v >= CP.v) ? d_jmax(one, eq_cl_opp) : ((zero - L) + (ow / d_jmax(tiny, CP)) * (one + L));
+    Dual6Dev nd_c0 = mx * eq_cl_opp  + x * live0;
+    Dual6Dev nd_c1 = mx * eq_jac_opp + x * live1;
+    Dual6Dev nd_c2 = mx * eq_cl_opp  + x * live2;
+    Dual6Dev nd_c3 = mx * eq_cl_opp  + x * live3;
+    Dual6Dev dt_cap = d_jmin(two * nd_c2, one);
+    J4[0] = zero - d_jmax(nd_c0, dt_cap);
+    J4[1] = zero - d_jmax(nd_c1, dt_cap);
+    J4[2] = zero - nd_c2;
+    J4[3] = zero - d_jmax(nd_c3, dt_cap);
+}
 
 __global__ void k_macro_readout_fwd_bwd(
     const float* __restrict__ S_fin, const DeviceTrainSample* __restrict__ smp,
@@ -1027,23 +1084,20 @@ __global__ void k_macro_readout_fwd_bwd(
     for (int idx = tid; idx < kValFeat; idx += 192) s_gzval[idx] = 0.0f;
     __syncthreads();
 
-    if (tid < (kRp + kRc) * 16) {
-        const int coord = tid >> 4, sub = tid & 15;
-        const bool is_c = (coord >= kRp);
-        const int r = is_c ? (coord - kRp) : coord;
-        const float* vw = is_c ? (P + O.off_V_cube + r * kValFeat) : (P + O.off_V_prob + r * kValFeat);
+    if (tid < kRro * 16) {
+        const int r = tid >> 4, sub = tid & 15;
+        const float* vw = P + O.off_V_ro + r * kValFeat;
         float acc = 0.0f;
         for (int f = sub; f < kValFeat; f += 16) acc += vw[f] * s_zval[f];
         #pragma unroll
         for (int off = 8; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
         if (sub == 0) {
-            const float* wfg = is_c ? (P + O.off_W_cfg + r * kPhaseDim) : (P + O.off_W_pfg + r * kPhaseDim);
-            const float* wfb = is_c ? (P + O.off_W_cfb + r * kPhaseDim) : (P + O.off_W_pfb + r * kPhaseDim);
+            const float* wfg = P + O.off_W_fg + r * kPhaseDim;
+            const float* wfb = P + O.off_W_fb + r * kPhaseDim;
             float fg = 0.0f, fb = 0.0f;
             for (int p = 0; p < kPhaseDim; ++p) { fg += wfg[p] * s_phi[p]; fb += wfb[p] * s_phi[p]; }
             const float zf = (1.0f + tanhf(fg)) * acc + fb;
-            if (is_c) { s_uc_r[r] = acc; s_fgc[r] = fg; s_zfc[r] = zf; s_hc_r[r] = d_silu(zf); }
-            else      { s_up_r[r] = acc; s_fgp[r] = fg; s_zfp[r] = zf; s_hp_r[r] = d_silu(zf); }
+            s_uro_r[r] = acc; s_fg_r[r] = fg; s_zf_r[r] = zf; s_hro_r[r] = d_silu(zf);
         }
     }
     __syncthreads();
@@ -1052,13 +1106,13 @@ __global__ void k_macro_readout_fwd_bwd(
         float lg6[6], craw[4];
         for (int c = 0; c < 6; ++c) {
             float acc = P[O.off_b_p + c];
-            for (int r = 0; r < kRp; ++r) acc += P[O.off_W_plin + c*kRp + r]*s_up_r[r] + P[O.off_W_pres + c*kRp + r]*s_hp_r[r];
+            for (int r = 0; r < kRro; ++r) acc += P[O.off_W_plin + c*kRro + r]*s_uro_r[r] + P[O.off_W_pres + c*kRro + r]*s_hro_r[r];
             for (int p = 0; p < kPhaseDim; ++p) acc += P[O.off_W_pphi + c*kPhaseDim + p]*s_phi[p];
             lg6[c] = acc;
         }
         for (int c = 0; c < 4; ++c) {
             float acc = P[O.off_b_c + c];
-            for (int r = 0; r < kRc; ++r) acc += P[O.off_W_clin + c*kRc + r]*s_uc_r[r] + P[O.off_W_cres + c*kRc + r]*s_hc_r[r];
+            for (int r = 0; r < kRro; ++r) acc += P[O.off_W_clin + c*kRro + r]*s_uro_r[r] + P[O.off_W_cres + c*kRro + r]*s_hro_r[r];
             for (int p = 0; p < kPhaseDim; ++p) acc += P[O.off_W_cphi + c*kPhaseDim + p]*s_phi[p];
             craw[c] = acc;
         }
@@ -1072,9 +1126,10 @@ __global__ void k_macro_readout_fwd_bwd(
 
         const float pw = p6[0]+p6[1]+p6[2], pgw = p6[0]+p6[1], pbw = p6[0], pgl = p6[4]+p6[5], pbl = p6[5];
         const float eq_cl = (2.0f*pw - 1.0f) + (pgw - pgl) + (pbw - pbl);
-        const float eq_jac = 2.0f*pw - 1.0f;
-        const float cf4[4] = {eq_cl + 1.25f*tanhf(craw[0]), eq_jac + 1.25f*tanhf(craw[1]),
-                              eq_cl + 1.25f*tanhf(craw[2]), eq_cl + 1.25f*tanhf(craw[3])};
+        Dual6Dev dJ4[4];
+        d_janowski_post_move_dual(p6, dJ4);
+        const float cf4[4] = {dJ4[0].v + 0.75f*tanhf(craw[0]), dJ4[1].v + 0.75f*tanhf(craw[1]),
+                              dJ4[2].v + 0.75f*tanhf(craw[2]), dJ4[3].v + 0.75f*tanhf(craw[3])};
 
         float ce = 0.0f;
         for (int c = 0; c < 6; ++c) if (smp[b].t6[c] > 1e-12f && om[c]) ce -= smp[b].t6[c] * logf(fmaxf(1e-30f, p6[c]));
@@ -1083,79 +1138,65 @@ __global__ void k_macro_readout_fwd_bwd(
         if (smp[b].has_cf) for (int c = 0; c < 4; ++c) { float d = cf4[c] - smp[b].t_cf[c]; l_cf += 0.25f * d * d; }
         atomicAdd(loss_out, smp[b].weight * (ce + lam_eq * deq * deq + lam_cf * l_cf) * inv_B);
 
-        // Readout VJP
+        // Readout VJP (exact Dual6Dev d(Janowski)/d(p6))
         const float wt = smp[b].weight * inv_B;
         static constexpr float kClC[6] = {+3.f, +2.f, +1.f, -1.f, -2.f, -3.f};
-        static constexpr float kJaC[6] = {+1.f, +1.f, +1.f, -1.f, -1.f, -1.f};
-        float geq_cl = wt * 2.0f * lam_eq * deq, geq_jac = 0.0f, gcraw[4]{};
+        const float geq_cl = wt * 2.0f * lam_eq * deq;
+        float gp6[6], gcraw[4]{};
+        for (int c = 0; c < 6; ++c) gp6[c] = geq_cl * kClC[c];
         if (smp[b].has_cf) {
             for (int c = 0; c < 4; ++c) {
                 const float gcf = wt * lam_cf * 0.5f * (cf4[c] - smp[b].t_cf[c]);
                 const float th = tanhf(craw[c]);
-                gcraw[c] = gcf * 1.25f * (1.0f - th * th);
-                if (c == 1) geq_jac += gcf; else geq_cl += gcf;
+                gcraw[c] = gcf * 0.75f * (1.0f - th * th);
+                for (int j = 0; j < 6; ++j) gp6[j] += gcf * dJ4[c].d[j];
             }
         }
-        float gp6[6], dot_pg = 0.0f;
-        for (int c = 0; c < 6; ++c) { gp6[c] = geq_cl * kClC[c] + geq_jac * kJaC[c]; dot_pg += p6[c] * gp6[c]; }
+        float dot_pg = 0.0f;
+        for (int c = 0; c < 6; ++c) dot_pg += p6[c] * gp6[c];
         float glg6[6]{};
         for (int c = 0; c < 6; ++c) if (om[c]) glg6[c] = wt * (p6[c] - smp[b].t6[c]) + p6[c] * (gp6[c] - dot_pg);
 
-        float gu_p[kRp]{}, gh_p[kRp]{};
+        float gu_ro[kRro]{}, gh_ro[kRro]{};
         for (int c = 0; c < 6; ++c) {
             atomicAdd(&G_acc[O.off_b_p + c], glg6[c]);
-            for (int r = 0; r < kRp; ++r) {
-                atomicAdd(&G_acc[O.off_W_plin + c*kRp + r], glg6[c] * s_up_r[r]);
-                atomicAdd(&G_acc[O.off_W_pres + c*kRp + r], glg6[c] * s_hp_r[r]);
-                gu_p[r] += glg6[c] * P[O.off_W_plin + c*kRp + r];
-                gh_p[r] += glg6[c] * P[O.off_W_pres + c*kRp + r];
+            for (int r = 0; r < kRro; ++r) {
+                atomicAdd(&G_acc[O.off_W_plin + c*kRro + r], glg6[c] * s_uro_r[r]);
+                atomicAdd(&G_acc[O.off_W_pres + c*kRro + r], glg6[c] * s_hro_r[r]);
+                gu_ro[r] += glg6[c] * P[O.off_W_plin + c*kRro + r];
+                gh_ro[r] += glg6[c] * P[O.off_W_pres + c*kRro + r];
             }
             for (int p = 0; p < kPhaseDim; ++p) atomicAdd(&G_acc[O.off_W_pphi + c*kPhaseDim + p], glg6[c] * s_phi[p]);
         }
-        for (int r = 0; r < kRp; ++r) {
-            const float gzf = gh_p[r] * d_silu_d(s_zfp[r]);
-            const float th = tanhf(s_fgp[r]);
-            const float gfg = gzf * s_up_r[r] * (1.0f - th * th);
-            s_gup_r[r] = gu_p[r] + gzf * (1.0f + th);
-            for (int p = 0; p < kPhaseDim; ++p) {
-                atomicAdd(&G_acc[O.off_W_pfg + r*kPhaseDim + p], gfg * s_phi[p]);
-                atomicAdd(&G_acc[O.off_W_pfb + r*kPhaseDim + p], gzf * s_phi[p]);
-            }
-        }
-        float gu_c[kRc]{}, gh_c[kRc]{};
         for (int c = 0; c < 4; ++c) {
             atomicAdd(&G_acc[O.off_b_c + c], gcraw[c]);
-            for (int r = 0; r < kRc; ++r) {
-                atomicAdd(&G_acc[O.off_W_clin + c*kRc + r], gcraw[c] * s_uc_r[r]);
-                atomicAdd(&G_acc[O.off_W_cres + c*kRc + r], gcraw[c] * s_hc_r[r]);
-                gu_c[r] += gcraw[c] * P[O.off_W_clin + c*kRc + r];
-                gh_c[r] += gcraw[c] * P[O.off_W_cres + c*kRc + r];
+            for (int r = 0; r < kRro; ++r) {
+                atomicAdd(&G_acc[O.off_W_clin + c*kRro + r], gcraw[c] * s_uro_r[r]);
+                atomicAdd(&G_acc[O.off_W_cres + c*kRro + r], gcraw[c] * s_hro_r[r]);
+                gu_ro[r] += gcraw[c] * P[O.off_W_clin + c*kRro + r];
+                gh_ro[r] += gcraw[c] * P[O.off_W_cres + c*kRro + r];
             }
             for (int p = 0; p < kPhaseDim; ++p) atomicAdd(&G_acc[O.off_W_cphi + c*kPhaseDim + p], gcraw[c] * s_phi[p]);
         }
-        for (int r = 0; r < kRc; ++r) {
-            const float gzf = gh_c[r] * d_silu_d(s_zfc[r]);
-            const float th = tanhf(s_fgc[r]);
-            const float gfg = gzf * s_uc_r[r] * (1.0f - th * th);
-            s_guc_r[r] = gu_c[r] + gzf * (1.0f + th);
+        for (int r = 0; r < kRro; ++r) {
+            const float gzf = gh_ro[r] * d_silu_d(s_zf_r[r]);
+            const float th = tanhf(s_fg_r[r]);
+            const float gfg = gzf * s_uro_r[r] * (1.0f - th * th);
+            s_guro_r[r] = gu_ro[r] + gzf * (1.0f + th);
             for (int p = 0; p < kPhaseDim; ++p) {
-                atomicAdd(&G_acc[O.off_W_cfg + r*kPhaseDim + p], gfg * s_phi[p]);
-                atomicAdd(&G_acc[O.off_W_cfb + r*kPhaseDim + p], gzf * s_phi[p]);
+                atomicAdd(&G_acc[O.off_W_fg + r*kPhaseDim + p], gfg * s_phi[p]);
+                atomicAdd(&G_acc[O.off_W_fb + r*kPhaseDim + p], gzf * s_phi[p]);
             }
         }
     }
     __syncthreads();
 
-    // Parallel V_prob & V_cube backward -> s_gzval
+    // Parallel V_ro backward -> s_gzval
     for (int f = tid; f < kValFeat; f += 192) {
         float gz = 0.0f;
-        for (int r = 0; r < kRp; ++r) {
-            atomicAdd(&G_acc[O.off_V_prob + r * kValFeat + f], s_gup_r[r] * s_zval[f]);
-            gz += s_gup_r[r] * P[O.off_V_prob + r * kValFeat + f];
-        }
-        for (int r = 0; r < kRc; ++r) {
-            atomicAdd(&G_acc[O.off_V_cube + r * kValFeat + f], s_guc_r[r] * s_zval[f]);
-            gz += s_guc_r[r] * P[O.off_V_cube + r * kValFeat + f];
+        for (int r = 0; r < kRro; ++r) {
+            atomicAdd(&G_acc[O.off_V_ro + r * kValFeat + f], s_guro_r[r] * s_zval[f]);
+            gz += s_guro_r[r] * P[O.off_V_ro + r * kValFeat + f];
         }
         s_gzval[f] = gz;
     }

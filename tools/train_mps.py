@@ -15,15 +15,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 CKPT_MAGIC = 0x47423943  # "C9BG"
-CKPT_VER   = 11
+CKPT_VER   = 14          # v14: Full-Tied Micro PDE (K1=1,K2=2,Km=2) + R_ro=18 + phi48 + 1,803p CirnoScreenV2
 L0_MAGIC   = 0x314C3943  # "C9L1"
+C9D_MAGIC  = 0x31443943  # "C9D1"
 
 H, D = 24, 72
 N_NODES = 26
 K_HOPF = 18
 K_GAUGE = 3
 K_ANA = 11
-K_PHASE = 32
+K_PHASE = 48
 N_REGS = 6
 N_VC = 8
 N_SLOTS = 8
@@ -32,7 +33,8 @@ R_AX, D_HID = 16, 48
 R_AX_M, D_HID_M = 12, 32
 EM_RANK = 8
 VAL_FEAT = 592
-R_P, R_C = 8, 4
+R_RO = 18                # v14 2x High-Rank Shared Readout (31,741 total params <= 32,000!)
+SCR_IN, SCR_HID, SCR_OUT = 176, 10, 3
 U_MAX_S2 = 1.25
 
 
@@ -224,7 +226,7 @@ def build_mqk(abw, ang):
 
 
 class Cirno9bgNet(nn.Module):
-    def __init__(self, K1=2, K2=4, Km=3):
+    def __init__(self, K1=1, K2=2, Km=2):
         super().__init__()
         self.K1, self.K2, self.Km = K1, K2, Km
         ana, vc_mat, reg_mem = build_bg_geo_tables()
@@ -232,7 +234,7 @@ class Cirno9bgNet(nn.Module):
         self.register_buffer("vc_mat", torch.from_numpy(vc_mat))  # [26, 6, 8]
         self.register_buffer("reg_mem", torch.from_numpy(reg_mem))# [6, 8, 26]
 
-        # Exact ordered parameter registry matching CirnoSpec::Build(1) byte-for-byte!
+        # Exact ordered parameter registry matching CirnoSpec::Build(1) v14 byte-for-byte!
         self.span_meta = []  # list of (attr_name, decay, is_mat)
 
         def reg_p(name, shape, decay, is_mat):
@@ -243,28 +245,28 @@ class Cirno9bgNet(nn.Module):
         reg_p("pos_emb", (N_NODES, D), True, True)
         reg_p("hopf_w",  (K_HOPF, D),  True, True)
 
-        for st in range(2):
-            px = f"b{st}_"
-            reg_p(px + "mqk_abw", (H, 5), False if False else True, False)
-            reg_p(px + "mqk_ang", (H, 2), False, False)
-            reg_p(px + "v_scale", (H,),   False, False)
-            reg_p(px + "r_V",     (H, 3), True,  False)
-            reg_p(px + "U_e",     (H, K_ANA),   False, True)
-            reg_p(px + "U_pq",    (H, N_NODES), False, True)
-            reg_p(px + "U_pk",    (H, N_NODES), False, True)
-            reg_p(px + "w_gauge", (H, K_GAUGE), False, False)
-            reg_p(px + "beta",    (H,),   False, False)
-            reg_p(px + "omega_a", (H,),   False, False)
-            reg_p(px + "gamma_a", (H,),   False, False)
-            reg_p(px + "P_in",    (R_AX, 2 * D), True, True)
-            reg_p(px + "W_up",    (D_HID, R_AX), True, True)
-            reg_p(px + "b_up",    (D_HID,),      False, False)
-            reg_p(px + "W_dn",    (R_AX, D_HID), True, True)
-            reg_p(px + "b_dn",    (R_AX,),       False, False)
-            reg_p(px + "Q_out",   (D, R_AX),     True, True)
-            reg_p(px + "b_out",   (D,),          False, False)
-            reg_p(px + "omega_m", (H,),          False, False)
-            reg_p(px + "gamma_m", (H,),          False, False)
+        # v14: Single weight-tied Micro PDE block shared across Stage 0 (K1) and Stage 1 (K2)!
+        px = "b0_"
+        reg_p(px + "mqk_abw", (H, 5), True, False)
+        reg_p(px + "mqk_ang", (H, 2), False, False)
+        reg_p(px + "v_scale", (H,),   False, False)
+        reg_p(px + "r_V",     (H, 3), True,  False)
+        reg_p(px + "U_e",     (H, K_ANA),   False, True)
+        reg_p(px + "U_pq",    (H, N_NODES), False, True)
+        reg_p(px + "U_pk",    (H, N_NODES), False, True)
+        reg_p(px + "w_gauge", (H, K_GAUGE), False, False)
+        reg_p(px + "beta",    (H,),   False, False)
+        reg_p(px + "omega_a", (H,),   False, False)
+        reg_p(px + "gamma_a", (H,),   False, False)
+        reg_p(px + "P_in",    (R_AX, 2 * D), True, True)
+        reg_p(px + "W_up",    (D_HID, R_AX), True, True)
+        reg_p(px + "b_up",    (D_HID,),      False, False)
+        reg_p(px + "W_dn",    (R_AX, D_HID), True, True)
+        reg_p(px + "b_dn",    (R_AX,),       False, False)
+        reg_p(px + "Q_out",   (D, R_AX),     True, True)
+        reg_p(px + "b_out",   (D,),          False, False)
+        reg_p(px + "omega_m", (H,),          False, False)
+        reg_p(px + "gamma_m", (H,),          False, False)
 
         reg_p("V_rot",    (N_SLOTS, H, 3),     True, False)
         reg_p("V_rot_vc", (N_VC_UNTIED, H, 3), True, False)
@@ -294,24 +296,27 @@ class Cirno9bgNet(nn.Module):
         reg_p("m_omega_m",   (H,),             False, False)
         reg_p("m_gamma_m",   (H,),             False, False)
 
-        reg_p("V_prob", (R_P, VAL_FEAT), True, True)
-        reg_p("W_pfg",  (R_P, K_PHASE),  True, True)
-        reg_p("W_pfb",  (R_P, K_PHASE),  True, True)
-        reg_p("W_plin", (6, R_P),        True, True)
-        reg_p("W_pres", (6, R_P),        True, True)
-        reg_p("W_pphi", (6, K_PHASE),    True, True)
-        reg_p("b_p",    (6,),            False, False)
+        # v13: Shared High-Rank Readout (R_ro = 9 -> 6,414 params, 2.25x cubeful rank!)
+        reg_p("V_ro",   (R_RO, VAL_FEAT), True, True)
+        reg_p("W_fg",   (R_RO, K_PHASE),  True, True)
+        reg_p("W_fb",   (R_RO, K_PHASE),  True, True)
+        reg_p("W_plin", (6, R_RO),        True, True)
+        reg_p("W_pres", (6, R_RO),        True, True)
+        reg_p("W_pphi", (6, K_PHASE),     True, True)
+        reg_p("b_p",    (6,),             False, False)
+        reg_p("W_clin", (4, R_RO),        True, True)
+        reg_p("W_cres", (4, R_RO),        True, True)
+        reg_p("W_cphi", (4, K_PHASE),     True, True)
+        reg_p("b_c",    (4,),             False, False)
 
-        reg_p("V_cube", (R_C, VAL_FEAT), True, True)
-        reg_p("W_cfg",  (R_C, K_PHASE),  True, True)
-        reg_p("W_cfb",  (R_C, K_PHASE),  True, True)
-        reg_p("W_clin", (4, R_C),        True, True)
-        reg_p("W_cres", (4, R_C),        True, True)
-        reg_p("W_cphi", (4, K_PHASE),    True, True)
-        reg_p("b_c",    (4,),            False, False)
+        # v13: Built-in Ultra-Fast CirnoScreenV2 Reply Screener (176 -> 10 -> 3 = 1,803 params!)
+        reg_p("S_w1",   (SCR_HID, SCR_IN),  True, True)
+        reg_p("S_b1",   (SCR_HID,),         False, False)
+        reg_p("S_w2",   (SCR_OUT, SCR_HID), True, True)
+        reg_p("S_b2",   (SCR_OUT,),         False, False)
 
         self.total_params = sum(getattr(self, nm).numel() for nm, _, _ in self.span_meta)
-        assert self.total_params == 31938, f"Expected 31938 params, got {self.total_params}"
+        assert self.total_params == 31741, f"Expected 31741 params, got {self.total_params}"
         self._init_physics()
 
     @torch.no_grad()
@@ -329,7 +334,7 @@ class Cirno9bgNet(nn.Module):
         self.pos_emb.copy_(pe.reshape(N_NODES, D) + gn((N_NODES, D), 0.08))
         self.hopf_w.copy_(gn((K_HOPF, D), 0.18 / math.sqrt(K_HOPF)))
 
-        for st in range(2):
+        for st in range(1):
             px = f"b{st}_"
             abw = gn((H, 5), 0.10)
             abw[:, 0] = 0.5 + gn((H,), 0.10)
@@ -379,24 +384,24 @@ class Cirno9bgNet(nn.Module):
         self.m_Q_out.copy_(gn((D, R_AX_M), 0.05 / math.sqrt(R_AX_M)))
 
         sd_vp = 0.5 / math.sqrt(VAL_FEAT)
-        self.V_prob.copy_(gn((R_P, VAL_FEAT), sd_vp))
-        self.W_pfg.copy_(gn((R_P, K_PHASE), 0.08))
-        self.W_pfb.copy_(gn((R_P, K_PHASE), 0.08))
-        self.W_plin.copy_(gn((6, R_P), 0.25))
-        self.W_pres.copy_(gn((6, R_P), 0.15))
+        self.V_ro.copy_(gn((R_RO, VAL_FEAT), sd_vp))
+        self.W_fg.copy_(gn((R_RO, K_PHASE), 0.08))
+        self.W_fb.copy_(gn((R_RO, K_PHASE), 0.08))
+        self.W_plin.copy_(gn((6, R_RO), 0.22))
+        self.W_pres.copy_(gn((6, R_RO), 0.14))
         self.W_pphi.copy_(gn((6, K_PHASE), 0.12))
-
-        self.V_cube.copy_(gn((R_C, VAL_FEAT), sd_vp * 0.5))
-        self.W_cfg.copy_(gn((R_C, K_PHASE), 0.05))
-        self.W_cfb.copy_(gn((R_C, K_PHASE), 0.05))
-        self.W_clin.copy_(gn((4, R_C), 0.08))
-        self.W_cres.copy_(gn((4, R_C), 0.05))
-        self.W_cphi.copy_(gn((4, K_PHASE), 0.05))
+        self.W_clin.copy_(gn((4, R_RO), 0.06))
+        self.W_cres.copy_(gn((4, R_RO), 0.04))
+        self.W_cphi.copy_(gn((4, K_PHASE), 0.04))
+        self.S_w1.copy_(gn((SCR_HID, SCR_IN), 0.15))
+        self.S_b1.zero_()
+        self.S_w2.copy_(gn((SCR_OUT, SCR_HID), 0.15))
+        self.S_b2.zero_()
 
     def save_c9bg(self, path):
         flat = np.concatenate([getattr(self, nm).detach().cpu().float().numpy().ravel()
                                for nm, _, _ in self.span_meta]).astype(np.float32)
-        assert flat.size == 31938
+        assert flat.size == 31741
         meta = CKPT_VER | ((self.K1 & 0xFF) << 8) | ((self.K2 & 0xFF) << 16) | ((self.Km & 0xFF) << 24)
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
@@ -408,19 +413,73 @@ class Cirno9bgNet(nn.Module):
     def load_c9bg(self, path):
         with open(path, "rb") as f:
             magic, spec_id, n_params, meta = struct.unpack("<4I", f.read(16))
-            assert magic == CKPT_MAGIC and spec_id == 1 and n_params == 31938
+            assert magic == CKPT_MAGIC and spec_id == 1
+            ver = meta & 0xFF
             flat = np.frombuffer(f.read(n_params * 4), dtype=np.float32).copy()
-        off = 0
-        for nm, _, _ in self.span_meta:
-            p = getattr(self, nm)
-            n = p.numel()
-            p.copy_(torch.from_numpy(flat[off:off + n].reshape(p.shape)).to(p.device))
-            off += n
+        if ver == CKPT_VER and n_params == 31741:
+            off = 0
+            for nm, _, _ in self.span_meta:
+                p = getattr(self, nm)
+                n = p.numel()
+                p.copy_(torch.from_numpy(flat[off:off + n].reshape(p.shape)).to(p.device))
+                off += n
+        elif ver == 13 and n_params == 31825:
+            # Seamless v13 (31,825p) -> v14 (31,741p, full-tied R_ro=18, phi48) warm-start!
+            dev = self.pos_emb.device
+            off = 0
+            def take(shape):
+                nonlocal off
+                sz = int(np.prod(shape))
+                t = torch.from_numpy(flat[off:off + sz].reshape(shape)).to(dev)
+                off += sz
+                return t
+            self.pos_emb.copy_(take((N_NODES, D)))
+            self.hopf_w.copy_(take((K_HOPF, D)))
+            blk_shapes = [
+                ("mqk_abw", (H, 5)), ("mqk_ang", (H, 2)), ("v_scale", (H,)), ("r_V", (H, 3)),
+                ("U_e", (H, K_ANA)), ("U_pq", (H, N_NODES)), ("U_pk", (H, N_NODES)), ("w_gauge", (H, K_GAUGE)),
+                ("beta", (H,)), ("omega_a", (H,)), ("gamma_a", (H,)),
+                ("P_in", (R_AX, 2 * D)), ("W_up", (D_HID, R_AX)), ("b_up", (D_HID,)),
+                ("W_dn", (R_AX, D_HID)), ("b_dn", (R_AX,)), ("Q_out", (D, R_AX)), ("b_out", (D,)),
+                ("omega_m", (H,)), ("gamma_m", (H,)),
+            ]
+            for _, shp in blk_shapes:
+                take(shp)  # discard v13 b0
+            for nm, shp in blk_shapes:
+                getattr(self, "b0_" + nm).copy_(take(shp))
+            for nm in ["V_rot", "V_rot_vc", "w_vc", "omega_vc", "gamma_vc",
+                       "m_type_bias", "m_mqk_abw", "m_mqk_ang", "m_v_scale", "m_r_V",
+                       "m_E_bias", "m_E_U", "m_E_V", "m_beta", "m_omega_a", "m_gamma_a", "m_P_in"]:
+                p = getattr(self, nm)
+                p.copy_(take(p.shape))
+            self.m_P_phi[:, :32].copy_(take((R_AX_M, 32)))
+            self.m_P_phi[:, 32:].zero_()
+            for nm in ["m_W_up", "m_b_up", "m_W_dn", "m_b_dn", "m_Q_out", "m_b_out", "m_omega_m", "m_gamma_m"]:
+                p = getattr(self, nm)
+                p.copy_(take(p.shape))
+            self.V_ro[:9].copy_(take((9, VAL_FEAT)))
+            self.W_fg[:9, :32].copy_(take((9, 32))); self.W_fg[:9, 32:].zero_()
+            self.W_fb[:9, :32].copy_(take((9, 32))); self.W_fb[:9, 32:].zero_()
+            self.W_plin[:, :9].copy_(take((6, 9)));  self.W_plin[:, 9:].mul_(0.10)
+            self.W_pres[:, :9].copy_(take((6, 9)));  self.W_pres[:, 9:].mul_(0.10)
+            self.W_pphi[:, :32].copy_(take((6, 32))); self.W_pphi[:, 32:].zero_()
+            self.b_p.copy_(take((6,)))
+            self.W_clin[:, :9].copy_(take((4, 9)));  self.W_clin[:, 9:].mul_(0.10)
+            self.W_cres[:, :9].copy_(take((4, 9)));  self.W_cres[:, 9:].mul_(0.10)
+            self.W_cphi[:, :32].copy_(take((4, 32))); self.W_cphi[:, 32:].zero_()
+            self.b_c.copy_(take((4,)))
+            for nm in ["S_w1", "S_b1", "S_w2", "S_b2"]:
+                p = getattr(self, nm)
+                p.copy_(take(p.shape))
+            assert off == 31825, f"Unexpected v13 offset {off}"
+            print(f"  Migrated C9BG v13 (31,825p) -> v14 (31,741p): tied b0<-b1 + R_ro=18 + phi48 warm-started!", flush=True)
+        else:
+            raise RuntimeError(f"Unsupported C9BG checkpoint ver={ver}, n_params={n_params}")
 
     def _run_stage(self, Scur, S0_flat, gcode, st_idx, n_ticks):
         # Scur: [B, H, 26, 3] head-major (zero-copy matmul!); S0_flat: [B, 26, D]
         B = Scur.shape[0]
-        px = f"b{st_idx}_"
+        px = "b0_"  # v14: full weight-tied Micro PDE block across Stage 0 & Stage 1!
         M = build_mqk(getattr(self, px + "mqk_abw"), getattr(self, px + "mqk_ang"))  # [H, 3, 3]
         MT = M.transpose(-1, -2).unsqueeze(0)                                        # [1, H, 3, 3]
         Vmat = getattr(self, px + "v_scale").view(H, 1, 1) * cayley_rot3x3(getattr(self, px + "r_V")) # [H, 3, 3]
@@ -476,7 +535,7 @@ class Cirno9bgNet(nn.Module):
         # [B, H, 6, 8, 1, 3] @ [1, H, 1, 8, 3, 3] -> sum over 8 slots -> [B, H, 6, 3]
         return torch.einsum("bhrsc,hscd->bhrd", S_rs, R)
 
-    def forward(self, df, gcode, phi, omask, blot_w):
+    def forward(self, df, gcode, phi, omask, blot_w, return_zval=False, detach_jan=False):
         B = df.shape[0]
         # 1. S^2 Embedding -> head-major Scur[B, H, 26, 3]
         e = (self.pos_emb.unsqueeze(0) + torch.matmul(df, self.hopf_w)).reshape(B, N_NODES, H, 3)
@@ -545,23 +604,18 @@ class Cirno9bgNet(nn.Module):
             Bm = F.linear(dn, self.m_Q_out, self.m_b_out).reshape(B, N_REGS, H, 3).permute(0, 2, 1, 3)
             Mcur = s2_llg_fwd(Mmid, Bm, m_comm, m_gamm)
 
-        # 5. Thin Decoupled Readouts
+        # 5. v13 Shared High-Rank Readout (R_ro = 9 shared FiLM features -> 6 probs + 4 cubeful residuals)
         Mflat = Mcur.permute(0, 2, 1, 3).reshape(B, N_REGS, D)
         q4 = Mflat[:, :4, :]
         q_std = torch.sqrt(((q4 - q4.mean(dim=1, keepdim=True)) ** 2).mean(dim=1) + 1e-6)
         zval = torch.cat([Mflat.reshape(B, N_REGS * D), M_glb, q_std, M_norm], dim=-1) # [B, 592]
 
-        u_p = F.linear(zval, self.V_prob)
-        fg_p = F.linear(phi, self.W_pfg)
-        fb_p = F.linear(phi, self.W_pfb)
-        h_p = F.silu((1.0 + torch.tanh(fg_p)) * u_p + fb_p)
-        lg6 = F.linear(u_p, self.W_plin) + F.linear(h_p, self.W_pres) + F.linear(phi, self.W_pphi) + self.b_p
-
-        u_c = F.linear(zval, self.V_cube)
-        fg_c = F.linear(phi, self.W_cfg)
-        fb_c = F.linear(phi, self.W_cfb)
-        h_c = F.silu((1.0 + torch.tanh(fg_c)) * u_c + fb_c)
-        craw = F.linear(u_c, self.W_clin) + F.linear(h_c, self.W_cres) + F.linear(phi, self.W_cphi) + self.b_c
+        u_ro = F.linear(zval, self.V_ro)
+        fg_ro = F.linear(phi, self.W_fg)
+        fb_ro = F.linear(phi, self.W_fb)
+        h_ro = F.silu((1.0 + torch.tanh(fg_ro)) * u_ro + fb_ro)
+        lg6 = F.linear(u_ro, self.W_plin) + F.linear(h_ro, self.W_pres) + F.linear(phi, self.W_pphi) + self.b_p
+        craw = F.linear(u_ro, self.W_clin) + F.linear(h_ro, self.W_cres) + F.linear(phi, self.W_cphi) + self.b_c
 
         # Masked 6-outcome softmax
         lg6_m = lg6.masked_fill(omask < 0.5, -1e9)
@@ -574,9 +628,38 @@ class Cirno9bgNet(nn.Module):
         pgl = p6[:, 4] + p6[:, 5]
         pbl = p6[:, 5]
         eq_cl = (2.0 * pw - 1.0) + (pgw - pgl) + (pbw - pbl)
-        eq_jac = 2.0 * pw - 1.0
-        th = 1.25 * torch.tanh(craw)
-        cf4 = torch.stack([eq_cl + th[:, 0], eq_jac + th[:, 1], eq_cl + th[:, 2], eq_cl + th[:, 3]], dim=-1)
+
+        # v12: Zero-parameter closed-form Janowski baseline (x = 0.68) + bounded volatility vig residual
+        pw_c = pw.clamp(1e-6, 1.0 - 1e-6)
+        pl_c = 1.0 - pw_c
+        ow = pl_c
+        W = 1.0 + (pgl + pbl) / pl_c
+        L = 1.0 + (pgw + pbw) / pw_c
+        eq_cl_opp = (2.0 * ow - 1.0) + (pgl - pgw) + (pbl - pbw)
+        eq_jac_opp = 2.0 * ow - 1.0
+        a = (L - 0.5) / (L + 1.0)
+        b = (W - 0.5) / (W + 1.0)
+        CP = (1.0 - b) / (1.0 - a * b).clamp(min=1e-4)
+        TP = a * CP
+        lin_c = -1.0 + 2.0 * (ow - TP) / (CP - TP).clamp(min=1e-4)
+        ones = torch.ones_like(ow)
+        live0 = torch.where(ow >= CP, torch.maximum(ones, eq_cl_opp),
+                torch.where(ow <= TP, torch.minimum(-ones, eq_cl_opp), lin_c))
+        live1 = torch.where(ow >= CP, ones, torch.where(ow <= TP, -ones, lin_c))
+        live2 = torch.where(ow <= TP, torch.minimum(-ones, eq_cl_opp),
+                            W - ((1.0 - ow) / (1.0 - TP).clamp(min=1e-4)) * (1.0 + W))
+        live3 = torch.where(ow >= CP, torch.maximum(ones, eq_cl_opp),
+                            -L + (ow / CP.clamp(min=1e-4)) * (1.0 + L))
+        nd_c0 = 0.32 * eq_cl_opp + 0.68 * live0
+        nd_c1 = 0.32 * eq_jac_opp + 0.68 * live1
+        nd_c2 = 0.32 * eq_cl_opp + 0.68 * live2
+        nd_c3 = 0.32 * eq_cl_opp + 0.68 * live3
+        dt_cap = torch.minimum(2.0 * nd_c2, ones)
+        J4 = torch.stack([-torch.maximum(nd_c0, dt_cap), -torch.maximum(nd_c1, dt_cap),
+                          -nd_c2, -torch.maximum(nd_c3, dt_cap)], dim=-1)
+        cf4 = (J4.detach() if detach_jan else J4) + 0.75 * torch.tanh(craw)
+        if return_zval:
+            return p6, eq_cl, cf4, zval, J4
         return p6, eq_cl, cf4
 
 
@@ -597,12 +680,11 @@ class Mp2sOptimizer:
         self.beta_cov = beta_cov
         self.lam_min = lam_min
         self.step_num = 0
-        self.n_params = model.total_params
-        self.m_flat = torch.zeros(self.n_params, dtype=torch.float32)
-        self.v_flat = torch.zeros(self.n_params, dtype=torch.float32)
         self.spans = []
         off = 0
         for nm, dec, is_mat in model.span_meta:
+            if nm.startswith("S_"):
+                continue  # CirnoScreenV2 is trained cleanly in Phase S from .c9d boards!
             p = getattr(model, nm)
             n = p.numel()
             st = {"nm": nm, "off": off, "n": n, "shape": tuple(p.shape), "decay": dec, "is_mat": is_mat, "steps": 0}
@@ -621,6 +703,9 @@ class Mp2sOptimizer:
                     st["P4_R"]  = torch.eye(c, dtype=torch.float64)
             self.spans.append(st)
             off += n
+        self.n_params = off
+        self.m_flat = torch.zeros(self.n_params, dtype=torch.float32)
+        self.v_flat = torch.zeros(self.n_params, dtype=torch.float32)
 
     @staticmethod
     def _ns_inv_sqrt_step(A, P):
@@ -744,6 +829,8 @@ class Mp2sOptimizer:
         upd_dev = upd_flat.to(dev)
         for s in self.spans:
             p = getattr(self.model, s["nm"])
+            if p.grad is None:
+                continue
             if s["decay"]:
                 p.mul_(1.0 - lr * wd)
             p.add_(upd_dev[s["off"]:s["off"] + s["n"]].view(s["shape"]), alpha=-lr)
@@ -759,23 +846,111 @@ def wsd_lr(prog, lr_max, lr_min, warmup=0.05, quench=0.75):
 
 
 # -----------------------------------------------------------------------------
-# Zero-Overhead .l0bin Loader (Reads Precomputed C++ Layer-0 Tensor Packs!)
+# Zero-Overhead .l0bin Loader (Transparently Reads Both v1 phi[32] & v2 phi[48]!)
 # -----------------------------------------------------------------------------
-L0_DTYPE = np.dtype([
-    ("df",        np.float32, (N_NODES, K_HOPF)),
-    ("gmask_lo",  np.uint32,  (N_NODES,)),
-    ("gmask_hi",  np.uint32,  (N_NODES,)),
-    ("phi",       np.float32, (K_PHASE,)),
-    ("omask",     np.uint8,   (6,)),
-    ("has_cf",    np.uint8),
-    ("pad0",      np.uint8),
-    ("blot_mask", np.uint32),
-    ("probs5",    np.float32, (5,)),
-    ("t6",        np.float32, (6,)),
-    ("t_eq",      np.float32),
-    ("cf",        np.float32, (4,)),
-    ("weight",    np.float32),
-], align=False)
+def compute_phi_extra16(boards):
+    """Exact 16 zero-redundancy bounded [-1, 1] Backgammon invariants matching C++/Metal/CUDA bit-for-bit!"""
+    N = boards.shape[0]
+    pts = boards[:, 1:25].astype(np.int32)
+    my_bar = boards[:, 25].astype(np.int32)
+    op_bar = boards[:, 0].astype(np.int32)
+    my_c = np.maximum(pts, 0)
+    op_c = np.maximum(-pts, 0)
+    my_on = my_c.sum(axis=1) + my_bar
+    op_on = op_c.sum(axis=1) + op_bar
+    idx = np.arange(1, 25, dtype=np.int32)[None, :]
+    my_pips = (my_c * idx).sum(axis=1) + my_bar * 25
+    op_pips = (op_c * (25 - idx)).sum(axis=1) + op_bar * 25
+
+    def keith_side(c_home, pips_f):
+        k = pips_f.astype(np.float32).copy()
+        k += np.maximum(0, c_home[:, 0] - 1) * 2.0
+        k += np.maximum(0, c_home[:, 1] - 1) * 1.0
+        k += np.maximum(0, c_home[:, 2] - 3) * 1.0
+        k += (c_home[:, 3] == 0).astype(np.float32) * 1.0
+        k += (c_home[:, 4] == 0).astype(np.float32) * 1.0
+        k += (c_home[:, 5] == 0).astype(np.float32) * 1.0
+        return k
+
+    k_my = keith_side(my_c[:, 0:6], my_pips)
+    k_op = keith_side(op_c[:, 23:17:-1], op_pips)
+
+    my_out_h = my_c[:, 6:].sum(axis=1) + my_bar
+    op_out_h = op_c[:, :18].sum(axis=1) + op_bar
+
+    q_my = (np.arange(24, dtype=np.int32) // 6)[None, :]
+    q_op = ((23 - np.arange(24, dtype=np.int32)) // 6)[None, :]
+    my_xov = (my_c * q_my).sum(axis=1) + my_bar * 4
+    op_xov = (op_c * q_op).sum(axis=1) + op_bar * 4
+
+    my_max = np.where(my_bar > 0, 25, np.where(my_c > 0, idx, 0).max(axis=1))
+    op_min = np.where(op_bar > 0, 0, np.where(op_c > 0, idx, 25).min(axis=1))
+
+    h_idx = np.arange(1, 7, dtype=np.int32)[None, :]
+    my_gaps = ((my_c[:, 0:6] == 0) & (h_idx < my_max[:, None])).sum(axis=1)
+    oh_idx = np.arange(19, 25, dtype=np.int32)[None, :]
+    op_gaps = ((op_c[:, 18:24] == 0) & (oh_idx > op_min[:, None])).sum(axis=1)
+
+    my_made = (my_c >= 2)
+    op_made = (op_c >= 2)
+    op_p_front = np.zeros(N, dtype=np.int32)
+    cur = np.zeros(N, dtype=np.int32)
+    for p in range(24):
+        cur = np.where(op_made[:, p], cur + 1, 0)
+        op_p_front = np.where(cur >= 3, np.maximum(op_p_front, p + 1), op_p_front)
+    my_trapped = ((my_c * (idx > op_p_front[:, None])).sum(axis=1) + my_bar) * (op_p_front > 0)
+
+    my_p_front = np.full(N, 25, dtype=np.int32)
+    cur = np.zeros(N, dtype=np.int32)
+    for p in range(23, -1, -1):
+        cur = np.where(my_made[:, p], cur + 1, 0)
+        my_p_front = np.where(cur >= 3, np.minimum(my_p_front, p + 1), my_p_front)
+    op_trapped = ((op_c * (idx < my_p_front[:, None])).sum(axis=1) + op_bar) * (my_p_front < 25)
+
+    my_in_op_h = my_c[:, 18:24].sum(axis=1) + my_bar
+    op_in_my_h = op_c[:, 0:6].sum(axis=1) + op_bar
+    my_blots = (pts == 1).sum(axis=1)
+    op_blots = (pts == -1).sum(axis=1)
+
+    ex = np.zeros((N, 16), dtype=np.float32)
+    ex[:, 0]  = np.clip((op_pips - my_pips) / np.sqrt(my_pips + op_pips + 4.0) * 0.2, -1.0, 1.0)
+    ex[:, 1]  = np.clip((k_op - k_my) / np.sqrt(k_my + k_op + 4.0) * 0.2, -1.0, 1.0)
+    ex[:, 2]  = np.where((my_on & 1) == 1, 1.0, -1.0)
+    ex[:, 3]  = np.where((op_on & 1) == 1, 1.0, -1.0)
+    ex[:, 4]  = my_out_h / 15.0
+    ex[:, 5]  = op_out_h / 15.0
+    ex[:, 6]  = np.clip(my_xov / 30.0, 0.0, 1.0)
+    ex[:, 7]  = np.clip(op_xov / 30.0, 0.0, 1.0)
+    ex[:, 8]  = my_gaps / 6.0
+    ex[:, 9]  = op_gaps / 6.0
+    ex[:, 10] = np.clip(my_trapped * 0.2, 0.0, 1.0)
+    ex[:, 11] = np.clip(op_trapped * 0.2, 0.0, 1.0)
+    ex[:, 12] = np.clip(my_in_op_h * 0.2, 0.0, 1.0)
+    ex[:, 13] = np.clip(op_in_my_h * 0.2, 0.0, 1.0)
+    ex[:, 14] = np.clip(my_blots * 0.2, 0.0, 1.0)
+    ex[:, 15] = np.clip(op_blots * 0.2, 0.0, 1.0)
+    return ex
+
+
+def _make_l0_dtype(pdim):
+    return np.dtype([
+        ("df",        np.float32, (N_NODES, K_HOPF)),
+        ("gmask_lo",  np.uint32,  (N_NODES,)),
+        ("gmask_hi",  np.uint32,  (N_NODES,)),
+        ("phi",       np.float32, (pdim,)),
+        ("omask",     np.uint8,   (6,)),
+        ("has_cf",    np.uint8),
+        ("pad0",      np.uint8),
+        ("blot_mask", np.uint32),
+        ("probs5",    np.float32, (5,)),
+        ("t6",        np.float32, (6,)),
+        ("t_eq",      np.float32),
+        ("cf",        np.float32, (4,)),
+        ("weight",    np.float32),
+    ], align=False)
+
+L0_DTYPE_V1 = _make_l0_dtype(32)
+L0_DTYPE    = _make_l0_dtype(K_PHASE)
 
 
 def load_l0bin(paths):
@@ -785,10 +960,23 @@ def load_l0bin(paths):
     for path in paths:
         with open(path, "rb") as f:
             magic, ver, cnt, rec_sz = struct.unpack("<4I", f.read(16))
-            assert magic == L0_MAGIC and rec_sz == L0_DTYPE.itemsize, (
-                f"Header mismatch in {path}: magic={hex(magic)} sz={rec_sz} vs {L0_DTYPE.itemsize}"
-            )
-            arr = np.frombuffer(f.read(cnt * rec_sz), dtype=L0_DTYPE).copy()
+            assert magic == L0_MAGIC, f"Bad magic in {path}: {hex(magic)}"
+            if rec_sz == L0_DTYPE.itemsize:
+                arr = np.frombuffer(f.read(cnt * rec_sz), dtype=L0_DTYPE).copy()
+            elif rec_sz == L0_DTYPE_V1.itemsize:
+                a1 = np.frombuffer(f.read(cnt * rec_sz), dtype=L0_DTYPE_V1)
+                c9d_path = path.replace(".l0bin", ".c9d")
+                c9d = load_c9d(c9d_path)
+                assert len(c9d) == cnt, f"Count mismatch {path} ({cnt}) vs {c9d_path} ({len(c9d)})"
+                arr = np.empty(cnt, dtype=L0_DTYPE)
+                for fn in L0_DTYPE.names:
+                    if fn == "phi":
+                        arr["phi"][:, :32] = a1["phi"]
+                        arr["phi"][:, 32:] = compute_phi_extra16(c9d["board"])
+                    else:
+                        arr[fn] = a1[fn]
+            else:
+                raise RuntimeError(f"Unsupported l0bin record size {rec_sz} in {path}")
             arrs.append(arr)
     return np.concatenate(arrs, axis=0) if len(arrs) > 1 else arrs[0]
 
@@ -826,11 +1014,298 @@ def unpack_batch(arr, idx, device):
     return df, gcode_t, phi, omask, blot_w_t, t6, t_eq, t_cf, has_cf, weight
 
 
-def compute_loss(p6, eq_cl, cf4, omask, t6, t_eq, t_cf, has_cf, weight, lam_eq=2.0, lam_cf=2.0):
+def compute_loss(p6, eq_cl, cf4, omask, t6, t_eq, t_cf, has_cf, weight,
+                 lam_eq=2.0, lam_cf=2.0, live_boost=1.0, n_pairs_in_batch=0, lam_delta=0.0,
+                 cf_state_w=(0.04, 0.22, 0.37, 0.37)):
     ce = -(t6 * omask * torch.log(p6.clamp(min=1e-12))).sum(dim=-1)
     l_eq = (eq_cl - t_eq) ** 2
-    l_cf = has_cf * ((cf4 - t_cf) ** 2).mean(dim=-1)
-    return (weight * (ce + lam_eq * l_eq + lam_cf * l_cf)).mean()
+    # Explicit gammon probability calibration (prevents pw vs pgw cancellation in cubeless equity!)
+    pgw = p6[:, 0] + p6[:, 1]; t_gw = t6[:, 0] + t6[:, 1]
+    pgl = p6[:, 4] + p6[:, 5]; t_gl = t6[:, 4] + t6[:, 5]
+    l_gam = (pgw - t_gw) ** 2 + (pgl - t_gl) ** 2
+    cw_vec = torch.tensor(cf_state_w, device=cf4.device, dtype=cf4.dtype)
+    cf_err = (((cf4 - t_cf) ** 2) * cw_vec).sum(dim=-1)
+    # Cross-state cube-vig & double/take margin consistency (sharpens double/redouble/take thresholds!)
+    vig_own = ((cf4[:, 2] - cf4[:, 3]) - (t_cf[:, 2] - t_cf[:, 3])) ** 2
+    vig_dbl = ((cf4[:, 1] - cf4[:, 2]) - (t_cf[:, 1] - t_cf[:, 2])) ** 2
+    cf_err = cf_err + 0.40 * vig_own + 0.25 * vig_dbl
+    if live_boost > 1.0:
+        is_live = ((t_cf[:, 1].abs() < 1.15) | ((t_cf[:, 2] - t_cf[:, 3]).abs() > 0.12)).float()
+        cf_wt = 1.0 + (live_boost - 1.0) * is_live
+        l_cf = has_cf * cf_wt * cf_err
+    else:
+        l_cf = has_cf * cf_err
+    base = (weight * (ce + lam_eq * l_eq + 0.50 * l_gam + lam_cf * l_cf)).mean()
+    if n_pairs_in_batch > 0 and lam_delta > 0.0:
+        # First 2*n_pairs_in_batch rows are consecutive sibling pairs (2*k, 2*k+1)!
+        m = 2 * n_pairs_in_batch
+        p_a, p_b = cf4[0:m:2], cf4[1:m:2]
+        t_a, t_b = t_cf[0:m:2], t_cf[1:m:2]
+        w_p = weight[0:m:2]
+        d_pred = p_a - p_b
+        d_targ = t_a - t_b
+        l_delta = (w_p * (((d_pred - d_targ) ** 2) * cw_vec).sum(dim=-1)).mean()
+        # Also sharpen cubeless sibling ranking directly on p6/eq_cl!
+        l_eq_delta = (w_p * (((eq_cl[0:m:2] - eq_cl[1:m:2]) - (t_eq[0:m:2] - t_eq[1:m:2])) ** 2)).mean()
+        return base + lam_delta * (l_delta + 0.25 * l_eq_delta)
+    return base
+
+
+def warmstart_cube_head(model, tr_arr, pair_arr, val_arr, device, lam_delta=12.0, live_boost=1.8, epochs=24):
+    """Phase A: Frozen-backbone warm-start of v13 shared R_ro=9 readout cubeful head."""
+    print("Phase A: Caching frozen-backbone embeddings for v13 R_ro=9 cubeful head warm-start...", flush=True)
+    t0 = time.time()
+    model.eval()
+    rng = np.random.default_rng(20261227)
+    n_s = min(len(tr_arr), 160000)
+    sub_s = tr_arr[rng.choice(len(tr_arr), n_s, replace=False)]
+
+    @torch.no_grad()
+    def cache_arr(arr):
+        N = len(arr)
+        zv = torch.empty((N, VAL_FEAT), dtype=torch.float32)
+        ph = torch.empty((N, K_PHASE), dtype=torch.float32)
+        j4 = torch.empty((N, 4), dtype=torch.float32)
+        tc = torch.empty((N, 4), dtype=torch.float32)
+        wt = torch.empty((N,), dtype=torch.float32)
+        for i in range(0, N, 1024):
+            idx = np.arange(i, min(N, i + 1024))
+            df, gc, phi, om, bw, _, _, t_cf, _, w = unpack_batch(arr, idx, device)
+            _, _, _, zval, J4 = model(df, gc, phi, om, bw, return_zval=True)
+            b = df.shape[0]
+            zv[i:i+b] = zval.cpu(); ph[i:i+b] = phi.cpu()
+            j4[i:i+b] = J4.cpu();   tc[i:i+b] = t_cf.cpu(); wt[i:i+b] = w.cpu()
+        return zv.to(device), ph.to(device), j4.to(device), tc.to(device), wt.to(device)
+
+    s_z, s_p, s_j, s_t, s_w = cache_arr(sub_s)
+    v_z, v_p, v_j, v_t, _   = cache_arr(val_arr)
+    has_p = (pair_arr is not None and len(pair_arr) >= 2)
+    if has_p:
+        p_z, p_p, p_j, p_t, p_w = cache_arr(pair_arr)
+    print(f"  Cached {n_s:,} singles + {len(pair_arr)//2 if has_p else 0:,} pairs in {time.time()-t0:.1f}s", flush=True)
+
+    # Warm-start cubeful output linear weights on frozen shared u_ro/h_ro features!
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(20261227)
+        model.W_clin.copy_(torch.randn(model.W_clin.shape, generator=g).mul_(0.04).to(device))
+        model.W_cres.copy_(torch.randn(model.W_cres.shape, generator=g).mul_(0.03).to(device))
+        model.W_cphi.copy_(torch.randn(model.W_cphi.shape, generator=g).mul_(0.03).to(device))
+        model.b_c.zero_()
+
+    # Precompute frozen u_ro, h_ro once for ultra-fast Phase A!
+    @torch.no_grad()
+    def make_uh(zv, ph):
+        u = F.linear(zv, model.V_ro)
+        fg = F.linear(ph, model.W_fg)
+        fb = F.linear(ph, model.W_fb)
+        h = F.silu((1.0 + torch.tanh(fg)) * u + fb)
+        return u, h
+
+    s_u, s_h = make_uh(s_z, s_p)
+    v_u, v_h = make_uh(v_z, v_p)
+    if has_p:
+        p_u, p_h = make_uh(p_z, p_p)
+
+    cube_params = [model.W_clin, model.W_cres, model.W_cphi, model.b_c]
+    opt = torch.optim.AdamW(cube_params, lr=6e-3, weight_decay=1e-3)
+    cw_vec = torch.tensor([0.05, 0.25, 0.35, 0.35], device=device, dtype=torch.float32)
+
+    def fwd_cube(u, h, ph, j4):
+        craw = F.linear(u, model.W_clin) + F.linear(h, model.W_cres) + F.linear(ph, model.W_cphi) + model.b_c
+        return j4 + 0.75 * torch.tanh(craw)
+
+    n_pairs_tot = (len(pair_arr) // 2) if has_p else 0
+    for ep in range(epochs):
+        perm = torch.randperm(n_s, device=device)
+        lr = 6e-3 * (1.0 - math.sqrt((ep + 1) / (epochs + 1.0))) + 1e-4
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+        for i in range(0, n_s, 1024):
+            idx = perm[i:i+1024]
+            opt.zero_grad()
+            pred = fwd_cube(s_u[idx], s_h[idx], s_p[idx], s_j[idx])
+            is_live = ((s_t[idx, 1].abs() < 1.15) | ((s_t[idx, 2] - s_t[idx, 3]).abs() > 0.12)).float()
+            cw = s_w[idx] * (1.0 + (live_boost - 1.0) * is_live)
+            loss = (cw * (((pred - s_t[idx]) ** 2) * cw_vec).sum(dim=-1)).mean()
+            if has_p:
+                pi = torch.randint(0, n_pairs_tot, (256,), device=device)
+                i0, i1 = 2 * pi, 2 * pi + 1
+                pa = fwd_cube(p_u[i0], p_h[i0], p_p[i0], p_j[i0])
+                pb = fwd_cube(p_u[i1], p_h[i1], p_p[i1], p_j[i1])
+                loss_p_abs = (p_w[i0] * 0.5 * ((((pa - p_t[i0]) ** 2) * cw_vec).sum(-1) + (((pb - p_t[i1]) ** 2) * cw_vec).sum(-1))).mean()
+                loss_p_del = (p_w[i0] * ((((pa - pb) - (p_t[i0] - p_t[i1])) ** 2) * cw_vec).sum(-1)).mean()
+                loss = loss + 1.5 * loss_p_abs + (lam_delta * 0.5) * loss_p_del
+            loss.backward()
+            opt.step()
+    with torch.no_grad():
+        vp = fwd_cube(v_u, v_h, v_p, v_j)
+        v_mae = float((vp - v_t).abs().mean().item())
+        p_del_mae = 0.0
+        if has_p:
+            pa = fwd_cube(p_u[0::2], p_h[0::2], p_p[0::2], p_j[0::2])
+            pb = fwd_cube(p_u[1::2], p_h[1::2], p_p[1::2], p_j[1::2])
+            p_del_mae = float(((pa - pb) - (p_t[0::2] - p_t[1::2])).abs().mean().item())
+        print(f"  Phase A Done ({time.time()-t0:.1f}s) | Frozen-Backbone Val CF MAE={v_mae:.4f} | Pair Delta MAE={p_del_mae:.4f}", flush=True)
+    model.train()
+
+
+C9D_DTYPE = np.dtype([
+    ("board", np.int8, (26,)),
+    ("pad0",  np.uint8, (2,)),
+    ("probs", np.float32, (5,)),
+    ("cf",    np.float32, (4,)),
+    ("has_cf", np.uint8),
+    ("pad1",  np.uint8, (3,)),
+    ("weight", np.float32),
+])
+
+def load_c9d(paths):
+    if isinstance(paths, str):
+        paths = [paths]
+    arrs = []
+    for p in paths:
+        with open(p, "rb") as f:
+            magic, ver, cnt, flags = struct.unpack("<4I", f.read(16))
+            assert magic == C9D_MAGIC, f"Bad c9d magic in {p}"
+            arrs.append(np.frombuffer(f.read(cnt * C9D_DTYPE.itemsize), dtype=C9D_DTYPE, count=cnt))
+    return np.concatenate(arrs, axis=0) if len(arrs) > 1 else arrs[0]
+
+def encode_screen_v2(boards):
+    """Exact 176-dim CirnoScreenV2 encoding matching C++ EncodeScreenV2 bit-for-bit!"""
+    N = boards.shape[0]
+    X = np.zeros((N, SCR_IN), dtype=np.float32)
+    pts = boards[:, 1:25].astype(np.int32)
+    for p in range(24):
+        v = pts[:, p]
+        base = p * 6
+        X[:, base + 0] = (v == 1)
+        X[:, base + 1] = (v == 2)
+        X[:, base + 2] = (v >= 3) * (0.75 + 0.25 * np.minimum(v - 2, 4))
+        X[:, base + 3] = (v == -1)
+        X[:, base + 4] = (v == -2)
+        X[:, base + 5] = (v <= -3) * (0.75 + 0.25 * np.minimum(-v - 2, 4))
+    my_bar = boards[:, 25].astype(np.int32)
+    op_bar = boards[:, 0].astype(np.int32)
+    my_on  = np.maximum(pts, 0).sum(axis=1) + my_bar
+    op_on  = np.maximum(-pts, 0).sum(axis=1) + op_bar
+    my_off = 15 - my_on
+    op_off = 15 - op_on
+    X[:, 144] = (my_bar >= 1); X[:, 145] = (my_bar >= 2); X[:, 146] = np.minimum(np.maximum(my_bar - 2, 0), 4) * 0.25
+    X[:, 147] = (op_bar >= 1); X[:, 148] = (op_bar >= 2); X[:, 149] = np.minimum(np.maximum(op_bar - 2, 0), 4) * 0.25
+    for k, th in enumerate([1, 3, 6, 9, 12, 14]):
+        X[:, 150 + k] = (my_off >= th)
+        X[:, 156 + k] = (op_off >= th)
+    idx = np.arange(1, 25, dtype=np.float32)
+    my_pips = (np.maximum(pts, 0) * idx).sum(axis=1) + my_bar * 25.0
+    op_pips = (np.maximum(-pts, 0) * (25.0 - idx)).sum(axis=1) + op_bar * 25.0
+    my_pos = np.where(pts > 0, idx, 0).max(axis=1)
+    my_max = np.where(my_bar > 0, 25, my_pos)
+    op_pos = np.where(pts < 0, idx, 25).min(axis=1)
+    op_min = np.where(op_bar > 0, 0, op_pos)
+    is_race = (my_max < op_min).astype(np.float32)
+    my_blot = (pts == 1); op_occ = (pts < 0)
+    op_blot = (pts == -1); my_occ = (pts > 0)
+    my_dshots = np.zeros(N, dtype=np.float32)
+    op_dshots = np.zeros(N, dtype=np.float32)
+    my_home_hits = np.zeros(N, dtype=np.float32)
+    for d in range(1, 7):
+        hit_m = my_blot[:, d:] & op_occ[:, :-d]
+        my_dshots += hit_m.any(axis=1)
+        my_dshots += ((op_bar > 0) & my_blot[:, d - 1]) * 1.5
+        # Points 1..12 (indices 0..11) hit by op_occ at p-d (indices d..11 in pts -> 0..(11-d) in hit_m)
+        if 12 > d:
+            my_home_hits += hit_m[:, :(12 - d)].sum(axis=1)
+        hit_o = op_blot[:, :-d] & my_occ[:, d:]
+        op_dshots += hit_o.any(axis=1)
+        op_dshots += ((my_bar > 0) & op_blot[:, 24 - d]) * 1.5
+    my_made = (pts >= 2); op_made = (pts <= -2)
+    my_pr = np.zeros(N, dtype=np.int32); cur = np.zeros(N, dtype=np.int32)
+    for p in range(24):
+        cur = np.where(my_made[:, p], cur + 1, 0); my_pr = np.maximum(my_pr, cur)
+    op_pr = np.zeros(N, dtype=np.int32); cur = np.zeros(N, dtype=np.int32)
+    for p in range(24):
+        cur = np.where(op_made[:, p], cur + 1, 0); op_pr = np.maximum(op_pr, cur)
+    X[:, 162] = is_race
+    X[:, 163] = np.clip((op_pips - my_pips) / 80.0, -2.0, 2.0)
+    X[:, 164] = my_pips / 200.0
+    X[:, 165] = op_pips / 200.0
+    X[:, 166] = my_blot.sum(axis=1) / 6.0
+    X[:, 167] = op_blot.sum(axis=1) / 6.0
+    X[:, 168] = my_made[:, 0:6].sum(axis=1) / 6.0
+    X[:, 169] = op_made[:, 18:24].sum(axis=1) / 6.0
+    X[:, 170] = np.minimum(my_dshots, 6.0) / 6.0
+    X[:, 171] = np.minimum(op_dshots, 6.0) / 6.0
+    X[:, 172] = my_pr / 6.0
+    X[:, 173] = op_pr / 6.0
+    X[:, 174] = ((pts == 1) & (idx[None, :] > op_min[:, None])).sum(axis=1) / 5.0
+    X[:, 175] = np.minimum(my_home_hits, 4.0) / 4.0
+    return X
+
+def train_screen_net(model, sing_c9d_paths, pair_c9d_paths, val_c9d_path, device, epochs=48):
+    """Phase S: Train built-in 1,803-param CirnoScreenV2 (176->10->3) with pairwise sibling-move delta loss."""
+    print("Phase S: Training built-in 1,803-param CirnoScreenV2 reply screener...", flush=True)
+    t0 = time.time()
+    s_arr = load_c9d(sing_c9d_paths)
+    p_arr = load_c9d(pair_c9d_paths) if pair_c9d_paths else None
+    v_arr = load_c9d(val_c9d_path)
+    X_s = torch.from_numpy(encode_screen_v2(s_arr["board"])).to(device)
+    Y_s = torch.from_numpy(s_arr["cf"][:, 1:4].copy()).to(device)
+    X_v = torch.from_numpy(encode_screen_v2(v_arr["board"])).to(device)
+    Y_v = torch.from_numpy(v_arr["cf"][:, 1:4].copy()).to(device)
+    has_p = (p_arr is not None and len(p_arr) >= 2)
+    if has_p:
+        n_p = len(p_arr) // 2
+        p_arr = p_arr[: 2 * n_p]
+        X_p = torch.from_numpy(encode_screen_v2(p_arr["board"])).to(device)
+        Y_p = torch.from_numpy(p_arr["cf"][:, 1:4].copy()).to(device)
+        W_p = torch.from_numpy(p_arr["weight"][0::2].copy()).to(device)
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(20261227)
+        model.S_w1.copy_(torch.randn(model.S_w1.shape, generator=g).mul_(0.15).to(device))
+        model.S_b1.zero_()
+        model.S_w2.copy_(torch.randn(model.S_w2.shape, generator=g).mul_(0.15).to(device))
+        model.S_b2.zero_()
+    params = [model.S_w1, model.S_b1, model.S_w2, model.S_b2]
+    opt = torch.optim.AdamW(params, lr=5e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    cw3 = torch.tensor([0.26, 0.37, 0.37], device=device, dtype=torch.float32)
+
+    def fwd_scr(x):
+        return F.linear(F.silu(F.linear(x, model.S_w1, model.S_b1)), model.S_w2, model.S_b2)
+
+    for ep in range(epochs):
+        perm = torch.randperm(len(X_s), device=device)
+        for i in range(0, len(X_s), 1024):
+            idx = perm[i:i+1024]
+            opt.zero_grad()
+            pred = fwd_scr(X_s[idx])
+            loss = (((pred - Y_s[idx]) ** 2) * cw3).sum(dim=-1).mean()
+            if has_p:
+                pi = torch.randint(0, n_p, (256,), device=device)
+                pa = fwd_scr(X_p[2 * pi]); pb = fwd_scr(X_p[2 * pi + 1])
+                ta = Y_p[2 * pi]; tb = Y_p[2 * pi + 1]
+                wp = W_p[pi]
+                l_del = (wp * ((((pa - pb) - (ta - tb)) ** 2) * cw3).sum(-1)).mean()
+                l_abs = (wp * 0.5 * ((((pa - ta) ** 2) * cw3).sum(-1) + (((pb - tb) ** 2) * cw3).sum(-1))).mean()
+                loss = loss + 12.0 * l_del + 1.0 * l_abs
+            loss.backward()
+            opt.step()
+        sched.step()
+    with torch.no_grad():
+        val_mae = float((fwd_scr(X_v) - Y_v).abs().mean().item())
+        rec_s = ""
+        if has_p:
+            pp = fwd_scr(X_p)
+            d_pred = pp[0::2] - pp[1::2]; d_true = Y_p[0::2] - Y_p[1::2]
+            better0 = (Y_p[0::2] > Y_p[1::2])
+            gap_w = torch.where(better0, pp[1::2] - pp[0::2], pp[0::2] - pp[1::2])
+            sig = (d_true.abs() > 0.015)
+            g_sig = gap_w[sig]
+            rec_s = (f" | PairDeltaMAE={(d_pred-d_true).abs().mean():.4f}"
+                     f" | Rec@0.18={(g_sig<=0.18).float().mean()*100:.1f}%"
+                     f" @0.20={(g_sig<=0.20).float().mean()*100:.1f}%"
+                     f" @0.25={(g_sig<=0.25).float().mean()*100:.1f}%")
+        print(f"  Phase S Done ({time.time()-t0:.1f}s) | Val CF MAE={val_mae:.4f}{rec_s}", flush=True)
 
 
 @torch.no_grad()
@@ -857,16 +1332,26 @@ def evaluate_val(model, val_arr, batch_size, device):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", nargs="+", required=True, help="One or more .l0bin training files")
+    ap.add_argument("--pairs", nargs="*", default=[], help="Optional paired-sibling .l0bin files (consecutive 2k, 2k+1)")
     ap.add_argument("--val", required=True, help="Held-out .l0bin validation file")
-    ap.add_argument("--out", required=True, help="Output C9BG v11 checkpoint path")
+    ap.add_argument("--out", required=True, help="Output C9BG v12 checkpoint path")
     ap.add_argument("--init", default="", help="Optional initial C9BG checkpoint")
+    ap.add_argument("--K1", type=int, default=1, help="Stage 0 spinor PDE ticks")
+    ap.add_argument("--K2", type=int, default=2, help="Stage 1 spinor PDE ticks")
+    ap.add_argument("--Km", type=int, default=2, help="Macro-spinor PDE ticks")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=512)
+    ap.add_argument("--pair-batch", type=int, default=128, help="Sibling pairs (=2*pair_batch boards) mixed per step")
     ap.add_argument("--lr", type=float, default=4.5e-3)
     ap.add_argument("--lr-min", type=float, default=3e-5)
     ap.add_argument("--wd", type=float, default=0.008)
     ap.add_argument("--lam-eq", type=float, default=2.5)
     ap.add_argument("--lam-cf", type=float, default=2.5)
+    ap.add_argument("--lam-delta", type=float, default=12.0, help="Pairwise sibling-move cubeful delta loss weight")
+    ap.add_argument("--live-boost", type=float, default=1.0, help="Upweight factor for live-cube window positions")
+    ap.add_argument("--warmstart-cube", action="store_true", help="Run Phase A frozen-backbone Janowski cube-head warm-start")
+    ap.add_argument("--train-screen", action="store_true", help="Run Phase S CirnoScreenV2 training from matching .c9d files")
+    ap.add_argument("--detach-janowski", action="store_true", help="Stop cubeful MSE gradients from distorting p6 via Janowski slope")
     ap.add_argument("--swa-tail", type=int, default=8)
     ap.add_argument("--eval-every", type=int, default=0, help="Evaluate & log every N steps (0 = per epoch)")
     ap.add_argument("--device", default="auto")
@@ -883,7 +1368,7 @@ def main():
     else:
         dev = torch.device(args.device)
 
-    model = Cirno9bgNet(K1=2, K2=4, Km=3).to(dev)
+    model = Cirno9bgNet(K1=args.K1, K2=args.K2, Km=args.Km).to(dev)
     if args.init:
         model.load_c9bg(args.init)
         print(f"Loaded initial checkpoint from {args.init}")
@@ -892,27 +1377,46 @@ def main():
     if args.verify_only:
         df, gc, phi, om, bw, t6, t_eq, t_cf, has_cf, _ = unpack_batch(val_arr, np.arange(4), dev)
         with torch.no_grad():
-            p6, eq_cl, cf4 = model(df, gc, phi, om, bw)
+            p6, eq_cl, cf4 = model(df, gc, phi, om, bw, detach_jan=args.detach_janowski)
         print("Verify sample 0..3 eq_cl:", eq_cl.cpu().numpy())
         print("Verify sample 0..3 cf[0]:", cf4[:, 0].cpu().numpy())
         return
 
     train_arr = load_l0bin(args.train)
+    pair_arr = load_l0bin(args.pairs) if args.pairs else None
+    n_pairs_tot = (len(pair_arr) // 2) if pair_arr is not None else 0
+    if pair_arr is not None:
+        pair_arr = pair_arr[: 2 * n_pairs_tot]
+
+    if args.train_screen:
+        s_c9d = [p.replace(".l0bin", ".c9d") for p in args.train]
+        p_c9d = [p.replace(".l0bin", ".c9d") for p in args.pairs] if args.pairs else []
+        v_c9d = args.val.replace(".l0bin", ".c9d")
+        train_screen_net(model, s_c9d, p_c9d, v_c9d, dev)
+
+    if args.warmstart_cube:
+        warmstart_cube_head(model, train_arr, pair_arr, val_arr, dev,
+                            lam_delta=args.lam_delta, live_boost=max(1.0, args.live_boost))
+
+    use_pairs = (n_pairs_tot > 0 and args.pair_batch > 0)
+    b_pair = min(args.pair_batch, args.batch // 2) if use_pairs else 0
+    b_sing = args.batch - 2 * b_pair
     N_tr = len(train_arr)
-    steps_ep = max(1, N_tr // args.batch)
+    steps_ep = max(1, N_tr // max(1, b_sing))
     total_steps = args.epochs * steps_ep
     opt = Mp2sOptimizer(model, max_dim=160, rms_mult=0.25, mat_lr_mult=1.35, refresh_every=10)
 
     print("=" * 80)
-    print(f"CIRNO9BG PYTORCH-{str(dev).upper()} TRAINER [31,938 params | MP-2S(p=1/4,rms_graft) + WSD + SWA({args.swa_tail})]")
-    print(f"  Train={N_tr:,} | Val={len(val_arr):,} | Epochs={args.epochs} | Batch={args.batch} | Steps/ep={steps_ep}")
+    print(f"CIRNO9BG PYTORCH-{str(dev).upper()} v14 TRAINER [31,741 params | Tied Micro (K1={args.K1},K2={args.K2},Km={args.Km}) + R_ro=18 + phi48 + CirnoScreenV2]")
+    print(f"  Singles={N_tr:,} ({b_sing}/st) | Pairs={n_pairs_tot:,} ({b_pair}x2/st) | Val={len(val_arr):,} | "
+          f"lam_cf={args.lam_cf} lam_delta={args.lam_delta} live_boost={args.live_boost} | Steps/ep={steps_ep}")
 
-    rng = np.random.default_rng(20261226)
+    rng = np.random.default_rng(20261227)
     best_metric = 1e9
     swa_sum = None
     swa_cnt = 0
     gstep = 0
-    swa_start_step = int(total_steps * 0.82)
+    swa_start_step = int(total_steps * 0.80)
     eval_every = args.eval_every if args.eval_every > 0 else steps_ep
 
     def record_eval(tag, avg_loss, sec_span, n_seen):
@@ -922,7 +1426,7 @@ def main():
         print(f"  {tag:14s} | lr={lr_cur:.2e} | loss={avg_loss:.4f} | "
               f"val_cl_ER={mae_cl*1000:.2f}mp (PR={mae_cl*500:.2f}) | val_cf_MAE={mae_cf:.4f} | "
               f"val_pw_MAE={mae_pw:.4f} | {sec_span:.1f}s ({n_seen/max(sec_span,1e-3)/1000:.2f}K bd/s)", flush=True)
-        metric = mae_cl + 0.7 * mae_cf
+        metric = 0.6 * mae_cl + 1.4 * mae_cf if use_pairs else (mae_cl + 0.7 * mae_cf)
         if metric < best_metric:
             best_metric = metric
             model.save_c9bg(args.out + ".best")
@@ -934,11 +1438,20 @@ def main():
         win_loss = 0.0
         win_steps = 0
         for st in range(steps_ep):
-            idx = perm[st * args.batch : (st + 1) * args.batch]
-            df, gc, phi, om, bw, t6, t_eq, t_cf, has_cf, wt = unpack_batch(train_arr, idx, dev)
+            s_idx = perm[st * b_sing : (st + 1) * b_sing]
+            if use_pairs:
+                p_ids = rng.integers(0, n_pairs_tot, size=b_pair)
+                p_idx = np.empty(2 * b_pair, dtype=np.int64)
+                p_idx[0::2] = 2 * p_ids
+                p_idx[1::2] = 2 * p_ids + 1
+                sub_arr = np.concatenate([pair_arr[p_idx], train_arr[s_idx]], axis=0)
+                df, gc, phi, om, bw, t6, t_eq, t_cf, has_cf, wt = unpack_batch(sub_arr, np.arange(len(sub_arr)), dev)
+            else:
+                df, gc, phi, om, bw, t6, t_eq, t_cf, has_cf, wt = unpack_batch(train_arr, s_idx, dev)
             model.zero_grad(set_to_none=True)
-            p6, eq_cl, cf4 = model(df, gc, phi, om, bw)
-            loss = compute_loss(p6, eq_cl, cf4, om, t6, t_eq, t_cf, has_cf, wt, args.lam_eq, args.lam_cf)
+            p6, eq_cl, cf4 = model(df, gc, phi, om, bw, detach_jan=args.detach_janowski)
+            loss = compute_loss(p6, eq_cl, cf4, om, t6, t_eq, t_cf, has_cf, wt,
+                                args.lam_eq, args.lam_cf, args.live_boost, b_pair, args.lam_delta)
             loss.backward()
             lr = wsd_lr(gstep / max(1, total_steps - 1), args.lr, args.lr_min)
             opt.step(lr, args.wd, grad_clip=1.0)
@@ -946,7 +1459,6 @@ def main():
             win_steps += 1
             gstep += 1
 
-            # Step-level SWA sampling across final quench window (every ~120 steps)
             if gstep >= swa_start_step and (gstep % 120 == 0 or gstep == total_steps):
                 vec = np.concatenate([getattr(model, nm).detach().cpu().float().numpy().ravel()
                                       for nm, _, _ in model.span_meta]).astype(np.float64)

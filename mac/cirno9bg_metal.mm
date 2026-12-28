@@ -80,6 +80,11 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    if (cmd == "profile") {
+        for (int bsz : {16, 64, 384, 1536}) metal.ProfileKernels(bsz, iters);
+        return 0;
+    }
+
     if (cmd == "bench") {
         for (int bsz : {32, 128, 512, 2048, 4096}) {
             const double ms = metal.BenchmarkBatch(bsz, iters);

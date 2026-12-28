@@ -17,8 +17,11 @@ data/
 # Intermediate training checkpoints & deterministic auto-generated bearoff cache
 # (Keep weights/cirno9bg_champion.c9bg tracked!)
 weights/cirno9bg_stage*
+weights/cirno9bg_v13*
+weights/cirno9bg_v14*
 weights/*.tmp
 weights/*.c9bo
+scratch/
 
 # Python & OS clutter
 __pycache__/

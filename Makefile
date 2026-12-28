@@ -1,5 +1,5 @@
 # =============================================================================
-# Cirno9bg — Native-S^2 Spinor Backgammon Engine (31,938 params <= 32,000)
+# Cirno9bg — Native-S^2 Spinor Backgammon Engine (31,741 params <= 32,000)
 # Default GPU target: NVIDIA RTX 5090 (Blackwell GB202, sm_120)
 # For Apple Silicon Metal 3.1 GPU, build in mac/ (`make -C mac`).
 # =============================================================================
